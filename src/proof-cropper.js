@@ -268,14 +268,8 @@ function rasterizeSubRect(page, cropRect, scale) {
   }
 }
 
-/**
- * Crops a high-clarity visual proof snippet from either a PDF page or an image buffer.
- * Combines MuPDF native vector text search (when `proofExcerpt` matches selectable PDF text)
- * with Gemini normalized `[ymin, xmin, ymax, xmax]` (0..1000) vision bounding boxes.
- */
-export function cropProofFromDocument({
-  bytes,
-  mimeType = 'application/pdf',
+function cropProofFromOpenDocument(doc, {
+  isPdf = true,
   pageNumber = 1,
   bboxNorm = null,
   proofExcerpt = '',
@@ -284,18 +278,9 @@ export function cropProofFromDocument({
   maxDimensionPx = 1480,
   maxOutputBytes = 480 * 1024,
 } = {}) {
-  if (!bytes || !bytes.length) {
-    return null;
-  }
-
-  const normalizedMime = String(mimeType || 'application/pdf').split(';')[0].trim().toLowerCase();
-  const isPdf = normalizedMime === 'application/pdf';
   const parsedBbox = parseNormalizedBbox(bboxNorm);
-
-  let doc;
   let page;
   try {
-    doc = mupdf.Document.openDocument(bytes, normalizedMime);
     if (doc.needsPassword()) return null;
     const pageCount = doc.countPages();
     if (pageCount <= 0) return null;
@@ -394,6 +379,45 @@ export function cropProofFromDocument({
     }
   } finally {
     safeDestroy(page);
+  }
+}
+
+/**
+ * Crops a high-clarity visual proof snippet from either a PDF page or an image buffer.
+ * Combines MuPDF native vector text search (when `proofExcerpt` matches selectable PDF text)
+ * with Gemini normalized `[ymin, xmin, ymax, xmax]` (0..1000) vision bounding boxes.
+ */
+export function cropProofFromDocument({
+  bytes,
+  mimeType = 'application/pdf',
+  pageNumber = 1,
+  bboxNorm = null,
+  proofExcerpt = '',
+  padRatio = 0.12,
+  minDimensionPx = 820,
+  maxDimensionPx = 1480,
+  maxOutputBytes = 480 * 1024,
+} = {}) {
+  if (!bytes || !bytes.length) {
+    return null;
+  }
+
+  const normalizedMime = String(mimeType || 'application/pdf').split(';')[0].trim().toLowerCase();
+  const isPdf = normalizedMime === 'application/pdf';
+  let doc;
+  try {
+    doc = mupdf.Document.openDocument(bytes, normalizedMime);
+    return cropProofFromOpenDocument(doc, {
+      isPdf,
+      pageNumber,
+      bboxNorm,
+      proofExcerpt,
+      padRatio,
+      minDimensionPx,
+      maxDimensionPx,
+      maxOutputBytes,
+    });
+  } finally {
     safeDestroy(doc);
   }
 }
@@ -441,6 +465,164 @@ export async function saveProofCrop({
     height: cropResult.height,
     mimeType: cropResult.mimeType,
   };
+}
+
+/**
+ * Opens a PDF once for exhaustive all-page inspection and reusable high-DPI proof cropping.
+ * Always call `reader.close()` in a `finally` block to release MuPDF WASM memory.
+ */
+export function openPdfForDeepInspection(
+  pdfBytes,
+  {
+    maxPages = null,
+    maxTextPerPage = 6000,
+  } = {},
+) {
+  const doc = mupdf.Document.openDocument(pdfBytes, 'application/pdf');
+  const close = () => safeDestroy(doc);
+
+  try {
+    if (doc.needsPassword()) {
+      return { pageCount: 0, inspectedPageCount: 0, encrypted: true, pages: [], renderPageImage: () => null, cropProof: () => null, close };
+    }
+    const pageCount = doc.countPages();
+    if (pageCount === 0) {
+      return { pageCount: 0, inspectedPageCount: 0, encrypted: false, pages: [], renderPageImage: () => null, cropProof: () => null, close };
+    }
+
+    const limit = Number.isSafeInteger(maxPages) && maxPages > 0 ? Math.min(pageCount, maxPages) : pageCount;
+    const pages = [];
+    for (let i = 0; i < limit; i++) {
+      let page;
+      let stext;
+      try {
+        page = doc.loadPage(i);
+        const bounds = page.getBounds();
+        const widthPt = Math.max(1, bounds[2] - bounds[0]);
+        const heightPt = Math.max(1, bounds[3] - bounds[1]);
+        let text = '';
+        try {
+          stext = page.toStructuredText('preserve-whitespace');
+          text = String(stext?.asText?.() ?? '')
+            .replace(/[ \t]+/g, ' ')
+            .replace(/\n{3,}/g, '\n\n')
+            .trim();
+        } finally {
+          safeDestroy(stext);
+        }
+        pages.push({
+          pageNumber: i + 1,
+          pageIndex: i,
+          text: text.slice(0, maxTextPerPage),
+          rawTextLength: text.length,
+          widthPt,
+          heightPt,
+        });
+      } finally {
+        safeDestroy(page);
+      }
+    }
+
+    const renderPageImage = (
+      pageNumber,
+      {
+        scale = 1.35,
+        maxDimension = 1800,
+        maxImageBytes = 2.6 * 1024 * 1024,
+        jpegQuality = 82,
+      } = {},
+    ) => {
+      const idx = clamp(Math.round(Number(pageNumber) || 1) - 1, 0, pageCount - 1);
+      let page;
+      let pixmap;
+      try {
+        page = doc.loadPage(idx);
+        const bounds = page.getBounds();
+        const longestPt = Math.max(1, bounds[2] - bounds[0], bounds[3] - bounds[1]);
+        const safeScale = clamp(Math.min(scale, maxDimension / longestPt), 0.15, 3.0);
+        pixmap = page.toPixmap(mupdf.Matrix.scale(safeScale, safeScale), mupdf.ColorSpace.DeviceRGB, false);
+        let bytes = Buffer.from(pixmap.asPNG());
+        let mimeType = 'image/png';
+        if (bytes.length > maxImageBytes) {
+          bytes = Buffer.from(pixmap.asJPEG(jpegQuality));
+          mimeType = 'image/jpeg';
+        }
+        if (bytes.length > maxImageBytes) {
+          bytes = Buffer.from(pixmap.asJPEG(66));
+          mimeType = 'image/jpeg';
+        }
+        return bytes.length <= maxImageBytes
+          ? { bytes, mimeType, width: pixmap.getWidth(), height: pixmap.getHeight() }
+          : null;
+      } finally {
+        safeDestroy(pixmap);
+        safeDestroy(page);
+      }
+    };
+
+    const cropProof = (options = {}) => cropProofFromOpenDocument(doc, { ...options, isPdf: true });
+
+    return {
+      pageCount,
+      inspectedPageCount: limit,
+      encrypted: false,
+      pages,
+      renderPageImage,
+      cropProof,
+      close,
+    };
+  } catch (err) {
+    close();
+    throw err;
+  }
+}
+
+/**
+ * Groups all pages of a PDF into inspection batches so every page is read:
+ * - Architectural drawing sheets: 1-2 high-res pages per batch
+ * - Scanned/image-heavy pages (low embedded text): 2-3 pages per batch
+ * - Text-rich legal/financial pages: 4-5 pages per batch
+ */
+export function planPdfPageBatches(
+  pages = [],
+  {
+    isDrawing = false,
+    drawingBatchSize = 1,
+    scannedBatchSize = 2,
+    textBatchSize = 4,
+    textRichThreshold = 140,
+  } = {},
+) {
+  if (!Array.isArray(pages) || pages.length === 0) return [];
+  if (isDrawing) {
+    const out = [];
+    for (let i = 0; i < pages.length; i += Math.max(1, drawingBatchSize)) {
+      out.push({ kind: 'drawing', pages: pages.slice(i, i + Math.max(1, drawingBatchSize)) });
+    }
+    return out;
+  }
+
+  const batches = [];
+  let current = [];
+  let currentKind = null;
+  const flush = () => {
+    if (current.length > 0) {
+      batches.push({ kind: currentKind, pages: current });
+      current = [];
+      currentKind = null;
+    }
+  };
+
+  for (const pg of pages) {
+    const kind = (pg.rawTextLength || pg.text?.length || 0) >= textRichThreshold ? 'text' : 'scanned';
+    const maxSize = kind === 'text' ? Math.max(1, textBatchSize) : Math.max(1, scannedBatchSize);
+    if (currentKind && currentKind !== kind) flush();
+    currentKind = kind;
+    current.push(pg);
+    if (current.length >= maxSize) flush();
+  }
+  flush();
+  return batches;
 }
 
 /**

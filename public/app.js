@@ -1040,9 +1040,9 @@ async function startReraAnalysis() {
 
 
 function intelDomain(row) {
-  if (['geo', 'geo_hazard'].includes(row.domain)) return 'geo';
-  if (['floor_plan', 'vaastu', 'room_usability'].includes(row.domain)) return 'floor_plan';
-  if (['noc_legal', 'noc_clearance', 'land_title'].includes(row.domain)) return 'noc_legal';
+  if (['geo', 'geo_hazard', 'connectivity_zoning'].includes(row.domain)) return 'geo';
+  if (['floor_plan', 'vaastu', 'room_usability', 'tower_floor_plate'].includes(row.domain)) return 'floor_plan';
+  if (['noc_legal', 'noc_clearance', 'land_title', 'approvals_permits', 'engineering_safety'].includes(row.domain)) return 'noc_legal';
   return 'site';
 }
 function createIntelCard(row) {
@@ -1054,20 +1054,53 @@ function createIntelCard(row) {
   const body = document.createElement('div'); body.className = 'intel-card-body';
   const verdict = document.createElement('span'); verdict.className = 'intel-verdict ' + String(row.verdict).toLowerCase(); verdict.textContent = row.verdict + ' \u00b7 Severity ' + row.severity;
   const badge = document.createElement('span'); badge.className = 'intel-agent'; badge.textContent = row.agent_id;
-  body.append(verdict, badge);
-  for (const [tag, text] of [['small', row.project_name], ['h3', row.hud_headline], ['p', row.spoken_answer], ['p', row.buyer_verify_q ? 'Ask: ' + row.buyer_verify_q : ''], ['small', row.proof_caption], ['small', [row.entity_label, row.source_page ? 'Source page ' + row.source_page : ''].filter(Boolean).join(' \u00b7 ')]]) {
-    if (!text) continue; const el = document.createElement(tag); el.textContent = text; body.append(el);
+  const topicBadge = document.createElement('span'); topicBadge.className = 'intel-topic'; topicBadge.textContent = row.domain || 'general';
+  body.append(verdict, badge, topicBadge);
+  for (const [tag, text, cls] of [
+    ['small', row.project_name, ''],
+    ['small', row.fact_key, 'intel-fact-key'],
+    ['h3', row.hud_headline, ''],
+    ['p', row.spoken_answer, ''],
+    ['p', row.buyer_verify_q ? 'Ask: ' + row.buyer_verify_q : '', ''],
+    ['small', row.proof_caption, ''],
+    ['small', [row.entity_label, row.source_page ? 'Source page ' + row.source_page : ''].filter(Boolean).join(' \u00b7 '), ''],
+  ]) {
+    if (!text) continue; const el = document.createElement(tag); if (cls) el.className = cls; el.textContent = text; body.append(el);
   }
   card.append(body); return card;
 }
+function populateIntelTopics(rows) {
+  const select = $('#intel-topic-filter');
+  const current = select.value || 'all';
+  const counts = {};
+  for (const r of rows) {
+    const d = r.domain || 'general';
+    counts[d] = (counts[d] || 0) + 1;
+  }
+  const keys = Object.keys(counts).sort();
+  select.innerHTML = '';
+  const allOpt = document.createElement('option'); allOpt.value = 'all'; allOpt.textContent = 'All topics'; select.append(allOpt);
+  for (const k of keys) {
+    const opt = document.createElement('option'); opt.value = k; opt.textContent = `${k} (${counts[k]})`; select.append(opt);
+  }
+  select.value = counts[current] ? current : 'all';
+}
 function renderIntel(gallery) {
   const job = state.intelJob; const rows = job?.results || [];
-  const filtered = rows.filter(row => ($('#intel-agent-filter').value === 'all' || row.agent_id === $('#intel-agent-filter').value) && ($('#intel-domain-filter').value === 'all' || intelDomain(row) === $('#intel-domain-filter').value) && ($('#intel-verdict-filter').value === 'all' || row.verdict === $('#intel-verdict-filter').value) && (!$('#intel-proofs-only').checked || Boolean(row.proofUrl)));
+  populateIntelTopics(rows);
+  const selectedTopic = $('#intel-topic-filter').value;
+  const filtered = rows.filter(row => ($('#intel-agent-filter').value === 'all' || row.agent_id === $('#intel-agent-filter').value) && ($('#intel-domain-filter').value === 'all' || intelDomain(row) === $('#intel-domain-filter').value) && (selectedTopic === 'all' || row.domain === selectedTopic) && ($('#intel-verdict-filter').value === 'all' || row.verdict === $('#intel-verdict-filter').value) && (!$('#intel-proofs-only').checked || Boolean(row.proofUrl)));
   const pages = Math.max(1, Math.ceil(filtered.length / state.pageSize)); state.intelPage = Math.min(state.intelPage, pages);
   const pageRows = filtered.slice((state.intelPage - 1) * state.pageSize, state.intelPage * state.pageSize);
   $('#intel-tab-count').textContent = '(' + rows.length + ')';
-  $('#intel-progress-title').textContent = job?.currentProjectName || 'Fetching project intelligence';
-  const progress = (job?.projectsCompleted || 0) + '/' + (job?.totalProjects || '?') + ' projects \u00b7 ' + (job?.totalInputTokens || 0) + ' input tokens';
+  $('#intel-progress-title').textContent = job?.currentStep || job?.currentProjectName || 'Fetching project intelligence';
+  const detailParts = [
+    (job?.projectsCompleted || 0) + '/' + (job?.totalProjects || '?') + ' projects',
+    job?.docsTotal ? job.docsCompleted + '/' + job.docsTotal + ' assets' : '',
+    job?.pagesTotal ? job.pagesCompleted + '/' + job.pagesTotal + ' PDF pages' : '',
+    (job?.totalInputTokens || 0) + ' input tokens',
+  ].filter(Boolean);
+  const progress = detailParts.join(' \u00b7 ');
   $('#intel-progress-detail').textContent = progress; $('#collection-meta').textContent = progress;
   $('#intel-summary-pill').textContent = rows.length + ' facts \u00b7 ' + (job?.stats?.riskCount || 0) + ' risks \u00b7 ' + (job?.stats?.proofCropsCount || 0) + ' proofs';
   $('#intel-csv-path').hidden = !job?.csvPath; $('#intel-csv-path').textContent = job?.csvPath ? 'Saved: reports/' + job.csvPath : '';
@@ -1090,19 +1123,20 @@ async function pollIntelAnalysis(id) {
 async function startIntelAnalysis() {
   const domains = [[$('#intel-domain-site'), 'site'], [$('#intel-domain-geo'), 'geo'], [$('#intel-domain-floor-plan'), 'floor_plan'], [$('#intel-domain-noc-legal'), 'noc_legal']].filter(([el]) => el.checked).map(([, domain]) => domain);
   if (!domains.length) { setNotice('Select at least one intelligence domain.'); return; }
+  const mode = $('#intel-mode').value || 'standard';
   const projectIds = $('#intel-project-ids').value.split(/[,\s]+/).filter(Boolean);
   const resumeCsv = $('#intel-resume-select').value;
   const sequence = ++state.intelSequence; clearTimeout(state.intelPollTimer);
   state.mode = 'intel'; state.intelPage = 1; state.intelJobId = null; state.intelJob = { status: 'running', results: [] }; render();
   try {
-    const job = await api('/v1/intel/analyze', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ maxProjects: Number($('#intel-limit').value), domains, ...(projectIds.length ? { projectIds } : {}), ...(resumeCsv ? { resumeCsv } : {}) }) });
+    const job = await api('/v1/intel/analyze', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode, maxProjects: Number($('#intel-limit').value), domains, ...(projectIds.length ? { projectIds } : {}), ...(resumeCsv ? { resumeCsv } : {}) }) });
     if (sequence !== state.intelSequence) { void fetch('/v1/intel/analyze/' + job.id, { method: 'DELETE' }).catch(() => {}); return; }
     state.intelJob = job; state.intelJobId = job.id; render(); await pollIntelAnalysis(job.id);
   } catch (error) { if (sequence !== state.intelSequence) return; state.intelJob = { ...state.intelJob, status: 'failed', error: error.message }; render(); }
 }
 $('#intel-tab').addEventListener('click', () => { state.mode = 'intel'; render(); });
 $('#analyze-intel-btn').addEventListener('click', startIntelAnalysis);
-for (const el of [$('#intel-agent-filter'), $('#intel-domain-filter'), $('#intel-verdict-filter'), $('#intel-proofs-only')]) el.addEventListener('change', () => { state.intelPage = 1; render(); });
+for (const el of [$('#intel-agent-filter'), $('#intel-domain-filter'), $('#intel-topic-filter'), $('#intel-verdict-filter'), $('#intel-proofs-only')]) el.addEventListener('change', () => { state.intelPage = 1; render(); });
 for (const [el, format] of [[$('#intel-export-csv'), 'csv'], [$('#intel-export-summary-csv'), 'summary_csv'], [$('#intel-export-json'), 'json']]) el.addEventListener('click', () => { if (state.intelJobId) window.location.assign('/v1/intel/analyze/' + state.intelJobId + '?format=' + format); });
 $('#cancel-intel-audit').addEventListener('click', async () => {
   if (!state.intelJobId) return;

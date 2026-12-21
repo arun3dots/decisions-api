@@ -75,7 +75,8 @@
           <div class="projects-banner intel-banner">
             <div class="projects-banner-copy"><strong>Multi-Agent Intelligence &amp; Visual Proofs (Phase 1 CSV)</strong><span>Extract buyer insights for six specialists, with cropped visual evidence and resumable CSV reports.</span></div>
             <div class="projects-banner-actions">
-              <label class="select-control"><span>Scope</span><select id="intel-limit"><option value="3">First 3 projects</option><option value="10">First 10 projects</option><option value="25">First 25 projects</option></select></label>
+              <label class="select-control"><span>Depth</span><select id="intel-mode"><option value="standard">Standard (fast batch)</option><option value="deep">Deep (all docs &amp; pages)</option></select></label>
+              <label class="select-control"><span>Scope</span><select id="intel-limit"><option value="1">1 project</option><option value="3" selected>First 3 projects</option><option value="10">First 10 projects</option><option value="25">First 25 projects</option></select></label>
               <label class="select-control"><span>Report</span><select id="intel-resume-select"><option value="">New intelligence CSV report</option></select></label>
               <fieldset class="intel-domains"><legend>Domains</legend><label><input type="checkbox" id="intel-domain-site" checked> Site</label><label><input type="checkbox" id="intel-domain-geo" checked> Geo</label><label><input type="checkbox" id="intel-domain-floor-plan" checked> Floor plan</label><label><input type="checkbox" id="intel-domain-noc-legal" checked> NOC / legal</label></fieldset>
               <label class="select-control"><span>Project IDs (optional, comma separated)</span><input id="intel-project-ids" type="text" placeholder="UUID, UUID" aria-label="Project IDs"></label>
@@ -172,7 +173,8 @@
           <div class="filter-bar audit-filter-bar" id="intel-filter-bar" hidden>
             <div class="audit-filters">
               <label class="select-control"><span>Specialist</span><select id="intel-agent-filter"><option value="all">All agents</option><option value="karthik">karthik</option><option value="ananya">ananya</option><option value="sana">sana</option><option value="sharon">sharon</option><option value="simran">simran</option><option value="riya">riya</option></select></label>
-              <label class="select-control"><span>Domain</span><select id="intel-domain-filter"><option value="all">All domains</option><option value="site">Site / finance</option><option value="geo">Geo</option><option value="floor_plan">Floor plan</option><option value="noc_legal">NOC / legal</option></select></label>
+              <label class="select-control"><span>Domain</span><select id="intel-domain-filter"><option value="all">All domains</option><option value="site">Site / finance / specs</option><option value="geo">Geo / zoning</option><option value="floor_plan">Floor plan / tower</option><option value="noc_legal">NOC / legal / eng</option></select></label>
+              <label class="select-control"><span>Topic</span><select id="intel-topic-filter"><option value="all">All topics</option></select></label>
               <label class="select-control"><span>Verdict</span><select id="intel-verdict-filter"><option value="all">All verdicts</option><option>RISK</option><option>WATCH</option><option>GOOD</option><option>INFO</option><option>MISSING</option></select></label>
               <label class="checkbox-control"><input id="intel-proofs-only" type="checkbox"><span>With visual proof</span></label>
               <span class="csv-pill summary-pill" id="intel-summary-pill"></span><span class="csv-pill" id="intel-csv-path" hidden></span>

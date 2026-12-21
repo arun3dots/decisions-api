@@ -14,7 +14,7 @@ import { createReraAnalyzer, formatReraAnalysisCsv, listReraReportCsvs, RERA_CLA
 import { createLocalCatalog } from './local-catalog.js';
 import { createSearchManager } from './search.js';
 import { InputError, validateImage } from './validation.js';
-import { createProjectIntelAnalyzer, INTEL_DOMAINS, listIntelReportCsvs } from './project-intel-analyzer.js';
+import { createProjectIntelAnalyzer, INTEL_DOMAINS, INTEL_MODES, listIntelReportCsvs } from './project-intel-analyzer.js';
 
 const MAX_BODY_BYTES = 14 * 1024 * 1024;
 const STATIC_FILES = new Map([
@@ -163,8 +163,21 @@ export function createServer({ apiKey = process.env.GEMINI_API_KEY, client, cata
         if (request.method === 'POST' && url.pathname === '/v1/intel/analyze') {
           const body = await readOptionalJson(request);
           if (!body || typeof body !== 'object' || Array.isArray(body)) throw new InputError('Expected an object');
-          for (const [key, min, max] of [['maxProjects', 1, Number.MAX_SAFE_INTEGER], ['offset', 0, Number.MAX_SAFE_INTEGER], ['maxPlansPerProject', 0, 10], ['maxDocsPerProject', 0, 25]]) {
-            if (body[key] !== undefined && (!Number.isSafeInteger(body[key]) || body[key] < min || body[key] > max)) throw new InputError(`${key} must be an integer between ${min} and ${max}`);
+          if (body.mode !== undefined && (typeof body.mode !== 'string' || !INTEL_MODES.includes(body.mode))) {
+            throw new InputError(`mode must be one of: ${INTEL_MODES.join(', ')}`);
+          }
+          const isDeep = body.mode === 'deep';
+          for (const [key, min, max] of [
+            ['maxProjects', 1, Number.MAX_SAFE_INTEGER],
+            ['offset', 0, Number.MAX_SAFE_INTEGER],
+            ['maxPlansPerProject', 0, isDeep ? 50 : 10],
+            ['maxDocsPerProject', 0, isDeep ? 200 : 25],
+            ['maxPagesPerDoc', 1, 500],
+            ['maxProjectImages', 0, 100],
+          ]) {
+            if (body[key] !== undefined && body[key] !== null && (!Number.isSafeInteger(body[key]) || body[key] < min || body[key] > max)) {
+              throw new InputError(`${key} must be an integer between ${min} and ${max}`);
+            }
           }
           for (const [key, allowed] of [['tiers', TIERS], ['domains', INTEL_DOMAINS]]) {
             if (body[key] !== undefined && (!Array.isArray(body[key]) || !body[key].length || body[key].some((v) => !allowed.includes(v)))) throw new InputError(`${key} must contain any of: ${allowed.join(', ')}`);
@@ -173,8 +186,8 @@ export function createServer({ apiKey = process.env.GEMINI_API_KEY, client, cata
           if (body.projectIds !== undefined && (!Array.isArray(body.projectIds) || !body.projectIds.length || body.projectIds.some((id) => typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)))) throw new InputError('projectIds must be a non-empty array of UUID strings');
           if (!apiKey && !intelAnalyzer) return sendJson(response, 503, { error: 'GEMINI_API_KEY is not configured' });
           intelManager ??= createProjectIntelAnalyzer({ client: new GoogleGenAI({ apiKey }), reportsDir });
-          const { maxProjects, offset, tiers, domains, maxPlansPerProject, maxDocsPerProject, resumeCsv, projectIds } = body;
-          return sendJson(response, 202, intelManager.start({ maxProjects, offset, tiers, domains, maxPlansPerProject, maxDocsPerProject, resumeCsv, projectIds }));
+          const { mode, maxProjects, offset, tiers, domains, maxPlansPerProject, maxDocsPerProject, maxPagesPerDoc, maxProjectImages, resumeCsv, projectIds } = body;
+          return sendJson(response, 202, intelManager.start({ mode, maxProjects, offset, tiers, domains, maxPlansPerProject, maxDocsPerProject, maxPagesPerDoc, maxProjectImages, resumeCsv, projectIds }));
         }
         const match = url.pathname.match(/^\/v1\/intel\/analyze\/([0-9a-f-]+)$/i);
         if (match && ['GET', 'DELETE'].includes(request.method)) {

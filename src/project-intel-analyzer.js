@@ -28,17 +28,20 @@ import {
   cropProofFromDocument,
   extractPdfPagesForInspection,
   formatNormalizedBbox,
+  openPdfForDeepInspection,
   parseNormalizedBbox,
+  planPdfPageBatches,
   saveProofCrop,
 } from './proof-cropper.js';
 
 const JOB_TTL_MS = 45 * 60 * 1000;
-const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_DOWNLOAD_BYTES = 40 * 1024 * 1024;
 const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
 export const DEFAULT_INTEL_MODEL = process.env.GEMINI_INTEL_MODEL || 'gemini-3.5-flash';
 export const FALLBACK_INTEL_MODEL = 'gemini-3.5-flash-lite';
 
+export const INTEL_MODES = ['standard', 'deep'];
 export const INTEL_DOMAINS = ['site', 'geo', 'floor_plan', 'noc_legal'];
 export const VALID_AGENTS = new Set(['karthik', 'ananya', 'sana', 'sharon', 'simran', 'riya']);
 export const VALID_VERDICTS = new Set(['GOOD', 'WATCH', 'RISK', 'INFO', 'MISSING']);
@@ -92,34 +95,72 @@ export const INTEL_SUMMARY_CSV_HEADERS = [
 
 const RERA_DOC_PRIORITY = new Map([
   // Tier 1: Critical NOCs & Affidavits-in-lieu
-  ['Electricity NOC (BESCOM)', { priority: 100, agentId: 'sana', domain: 'noc_clearance', keywords: ['bescom', 'kva', 'kv', 'substation', 'transformer', 'tariff', 'temporary', 'affidavit'] }],
-  ['Water & Sewage NOC (BWSSB)', { priority: 99, agentId: 'sana', domain: 'noc_clearance', keywords: ['bwssb', 'water', 'borewell', 'stp', 'sewage', 'kld', 'tanker', 'municipal'] }],
-  ['Groundwater NOC (KGWA)', { priority: 94, agentId: 'sana', domain: 'noc_clearance', keywords: ['kgwa', 'groundwater', 'borewell', 'recharge', 'yield', 'valid'] }],
-  ['Fire Safety NOC', { priority: 97, agentId: 'sana', domain: 'noc_clearance', keywords: ['fire', 'height', 'meters', 'floors', 'setback', 'valid'] }],
-  ['Airport Height NOC (AAI / HAL)', { priority: 96, agentId: 'sana', domain: 'noc_clearance', keywords: ['aai', 'hal', 'height', 'amsl', 'elevation', 'valid', 'expiry'] }],
-  ['Environmental Clearance', { priority: 95, agentId: 'sana', domain: 'noc_clearance', keywords: ['seiaa', 'ec', 'built-up', 'stp', 'cer', 'greenbelt', 'valid'] }],
-  ['Pollution Control NOC (KSPCB)', { priority: 93, agentId: 'sana', domain: 'noc_clearance', keywords: ['kspcb', 'consent', 'cfe', 'dg', 'stp', 'discharge', 'valid'] }],
-  ['Affidavit / Undertaking', { priority: 92, agentId: 'sana', domain: 'noc_clearance', keywords: ['affidavit', 'undertaking', 'noc', 'bescom', 'bwssb', 'pending', 'applied'] }],
-  ['Form B Affidavit', { priority: 90, agentId: 'sana', domain: 'land_title', keywords: ['encumbrance', 'title', 'mortgage', 'completion', 'owner', 'litigation'] }],
-  ['JDA Affidavit / Undertaking', { priority: 89, agentId: 'sana', domain: 'land_title', keywords: ['joint', 'share', 'owner', 'developer', 'allocation'] }],
-  ['Section 3 Affidavit', { priority: 87, agentId: 'sana', domain: 'noc_clearance', keywords: ['ongoing', 'booking', 'marketing', 'prior'] }],
+  ['Electricity NOC (BESCOM)', { priority: 100, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['bescom', 'kva', 'kv', 'substation', 'transformer', 'tariff', 'temporary', 'affidavit'] }],
+  ['Water & Sewage NOC (BWSSB)', { priority: 99, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['bwssb', 'water', 'borewell', 'stp', 'sewage', 'kld', 'tanker', 'municipal'] }],
+  ['Groundwater NOC (KGWA)', { priority: 94, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['kgwa', 'groundwater', 'borewell', 'recharge', 'yield', 'valid'] }],
+  ['Fire Safety NOC', { priority: 97, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['fire', 'height', 'meters', 'floors', 'setback', 'valid'] }],
+  ['Airport Height NOC (AAI / HAL)', { priority: 96, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['aai', 'hal', 'height', 'amsl', 'elevation', 'valid', 'expiry'] }],
+  ['Environmental Clearance', { priority: 95, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['seiaa', 'ec', 'built-up', 'stp', 'cer', 'greenbelt', 'valid'] }],
+  ['Pollution Control NOC (KSPCB)', { priority: 93, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['kspcb', 'consent', 'cfe', 'dg', 'stp', 'discharge', 'valid'] }],
+  ['Affidavit / Undertaking', { priority: 92, agentId: 'sana', domain: 'noc_clearance', profile: 'legal', keywords: ['affidavit', 'undertaking', 'noc', 'bescom', 'bwssb', 'pending', 'applied'] }],
+  ['Form B Affidavit', { priority: 90, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['encumbrance', 'title', 'mortgage', 'completion', 'owner', 'litigation'] }],
+  ['JDA Affidavit / Undertaking', { priority: 89, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['joint', 'share', 'owner', 'developer', 'allocation'] }],
+  ['Section 3 Affidavit', { priority: 87, agentId: 'sana', domain: 'noc_clearance', profile: 'legal', keywords: ['ongoing', 'booking', 'marketing', 'prior'] }],
   // Tier 2: RERA Orders, Core Approvals & Land Title
-  ['RERA Reply / Order', { priority: 86, agentId: 'sana', domain: 'noc_clearance', keywords: ['query', 'extension', 'penalty', 'notice', 'order', 'delay', 'corrigendum'] }],
-  ['Plan Sanction Order', { priority: 85, agentId: 'sana', domain: 'noc_clearance', keywords: ['sanction', 'far', 'fsi', 'floors', 'units', 'road width', 'relinquishment'] }],
-  ['Occupancy Certificate (OC)', { priority: 84, agentId: 'sana', domain: 'noc_clearance', keywords: ['occupancy', 'completion', 'partial', 'blocks', 'towers'] }],
-  ['Commencement Certificate (CC)', { priority: 82, agentId: 'sana', domain: 'noc_clearance', keywords: ['commencement', 'plinth', 'foundation', 'sanction'] }],
-  ['Building License', { priority: 81, agentId: 'sana', domain: 'noc_clearance', keywords: ['license', 'validity', 'floors', 'dwelling', 'condition'] }],
-  ['Title Report / Legal Opinion', { priority: 80, agentId: 'sana', domain: 'land_title', keywords: ['title', 'litigation', 'mortgage', 'charge', 'encumbrance', 'survey', 'khata'] }],
-  ['Joint Development / Sharing Agreement (JDA)', { priority: 79, agentId: 'sana', domain: 'land_title', keywords: ['ratio', 'share', 'revenue', 'area', 'landowner', 'mortgage', 'deposit'] }],
-  ['Encumbrance Certificate (EC)', { priority: 78, agentId: 'sana', domain: 'land_title', keywords: ['form 15', 'form 16', 'nil', 'mortgage', 'bank', 'loan', 'charge'] }],
-  ['Relinquishment / Gift / Partition Deed', { priority: 75, agentId: 'sana', domain: 'land_title', keywords: ['park', 'civic amenity', 'road widening', 'area', 'sqm'] }],
-  ['Sale Deed', { priority: 73, agentId: 'sana', domain: 'land_title', keywords: ['vendor', 'purchaser', 'schedule', 'survey', 'consideration'] }],
-  ['Land Conversion Order', { priority: 71, agentId: 'sana', domain: 'land_title', keywords: ['non-agricultural', 'residential', 'dc', 'condition', 'kharaab'] }],
-  ['RERA Certificate', { priority: 70, agentId: 'sana', domain: 'noc_clearance', keywords: ['registration', 'valid', 'completion', 'approved'] }],
+  ['RERA Reply / Order', { priority: 86, agentId: 'sana', domain: 'approvals_permits', profile: 'approval', keywords: ['query', 'extension', 'penalty', 'notice', 'order', 'delay', 'corrigendum'] }],
+  ['Plan Sanction Order', { priority: 85, agentId: 'sana', domain: 'approvals_permits', profile: 'approval', keywords: ['sanction', 'far', 'fsi', 'floors', 'units', 'road width', 'relinquishment'] }],
+  ['Occupancy Certificate (OC)', { priority: 84, agentId: 'sana', domain: 'approvals_permits', profile: 'approval', keywords: ['occupancy', 'completion', 'partial', 'blocks', 'towers'] }],
+  ['Commencement Certificate (CC)', { priority: 82, agentId: 'sana', domain: 'approvals_permits', profile: 'approval', keywords: ['commencement', 'plinth', 'foundation', 'sanction'] }],
+  ['Building License', { priority: 81, agentId: 'sana', domain: 'approvals_permits', profile: 'approval', keywords: ['license', 'validity', 'floors', 'dwelling', 'condition'] }],
+  ['Title Report / Legal Opinion', { priority: 80, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['title', 'litigation', 'mortgage', 'charge', 'encumbrance', 'survey', 'khata'] }],
+  ['Joint Development / Sharing Agreement (JDA)', { priority: 79, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['ratio', 'share', 'revenue', 'area', 'landowner', 'mortgage', 'deposit'] }],
+  ['Encumbrance Certificate (EC)', { priority: 78, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['form 15', 'form 16', 'nil', 'mortgage', 'bank', 'loan', 'charge'] }],
+  ['Relinquishment / Gift / Partition Deed', { priority: 75, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['park', 'civic amenity', 'road widening', 'area', 'sqm'] }],
+  ['Sale Deed', { priority: 73, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['vendor', 'purchaser', 'schedule', 'survey', 'consideration'] }],
+  ['Land Conversion Order', { priority: 71, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['non-agricultural', 'residential', 'dc', 'condition', 'kharaab'] }],
+  ['RERA Certificate', { priority: 70, agentId: 'sana', domain: 'approvals_permits', profile: 'approval', keywords: ['registration', 'valid', 'completion', 'approved'] }],
   // Tier 3: Buyer Agreements & Financial Clauses
-  ['Agreement for Sale (ATS)', { priority: 88, agentId: 'simran', domain: 'finance_ats', keywords: ['possession', 'grace', 'force majeure', 'interest', 'forfeiture', 'cancellation', 'corpus', 'maintenance', 'escalation'] }],
-  ['Allotment Letter', { priority: 74, agentId: 'simran', domain: 'finance_ats', keywords: ['booking', 'cancellation', 'forfeiture', 'payment', 'gst', 'possession'] }],
-  ['Project Cost / Funding Estimate', { priority: 66, agentId: 'simran', domain: 'finance_ats', keywords: ['estimated cost', 'incurred', 'balance', 'form 1', 'form 2', 'form 3'] }],
+  ['Agreement for Sale (ATS)', { priority: 88, agentId: 'simran', domain: 'finance_ats', profile: 'ats', keywords: ['possession', 'grace', 'force majeure', 'interest', 'forfeiture', 'cancellation', 'corpus', 'maintenance', 'escalation'] }],
+  ['Allotment Letter', { priority: 74, agentId: 'simran', domain: 'finance_ats', profile: 'ats', keywords: ['booking', 'cancellation', 'forfeiture', 'payment', 'gst', 'possession'] }],
+  ['Project Cost / Funding Estimate', { priority: 66, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['estimated cost', 'incurred', 'balance', 'form 1', 'form 2', 'form 3'] }],
+]);
+
+// Extended metadata for deep single-project extraction covering all RERA document types.
+const DEEP_RERA_DOC_META = new Map([
+  ...RERA_DOC_PRIORITY.entries(),
+  ['Work Order (BDA / BBMP)', { priority: 83, agentId: 'sana', domain: 'approvals_permits', profile: 'approval', keywords: ['work order', 'road', 'civic', 'bank guarantee', 'condition', 'validity'] }],
+  ['Telecom NOC (BSNL)', { priority: 69, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['bsnl', 'telecom', 'duct', 'valid', 'condition'] }],
+  ['Tree / Forest NOC', { priority: 69, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['tree', 'forest', 'buffer', 'compensatory'] }],
+  ['Metro / Railway / Lift / Traffic NOC', { priority: 69, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['bmrcl', 'metro', 'railway', 'lift', 'traffic', 'valid'] }],
+  ['Other NOC / Clearance', { priority: 68, agentId: 'sana', domain: 'noc_clearance', profile: 'noc', keywords: ['noc', 'clearance', 'condition', 'valid'] }],
+  ['Khata / Khata Extract', { priority: 72, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['khata', 'pid', 'owner', 'area', 'tax'] }],
+  ['Mutation Register (MR)', { priority: 67, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['mutation', 'survey', 'owner', 'extent'] }],
+  ['Land Survey / Revenue Record (Akarband / Phodi / RTC)', { priority: 67, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['rtc', 'pahani', 'survey', 'akarband', 'kharab', 'extent'] }],
+  ['Power of Attorney (GPA)', { priority: 76, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['attorney', 'gpa', 'sell', 'conveyance', 'mortgage', 'irrevocable', 'revoke'] }],
+  ['Family Tree / Death Certificate', { priority: 62, agentId: 'sana', domain: 'land_title', profile: 'legal', keywords: ['heir', 'family', 'death', 'deceased'] }],
+  ['Master Plan', { priority: 77, agentId: 'sharon', domain: 'master_plan', profile: 'drawing', isDrawing: true, keywords: ['stp', 'owc', 'transformer', 'entry', 'exit', 'setback', 'park', 'road', 'legend'] }],
+  ['Floor Plan', { priority: 76, agentId: 'ananya', domain: 'tower_floor_plate', profile: 'drawing', isDrawing: true, keywords: ['parking', 'basement', 'lift', 'stair', 'refuge', 'corridor', 'units', 'setback'] }],
+  ['Individual Floor Plan', { priority: 76, agentId: 'ananya', domain: 'room_usability', profile: 'drawing', isDrawing: true, keywords: ['bedroom', 'kitchen', 'toilet', 'balcony', 'north', 'carpet'] }],
+  ['STP Drawing / Report', { priority: 75, agentId: 'sana', domain: 'engineering_safety', profile: 'drawing', isDrawing: true, keywords: ['kld', 'stp', 'mbbr', 'sbr', 'mbr', 'reuse', 'sludge'] }],
+  ['Elevation Drawing', { priority: 72, agentId: 'sharon', domain: 'elevation_structure', profile: 'drawing', isDrawing: true, keywords: ['height', 'section', 'floor', 'terrace', 'basement', 'elevation'] }],
+  ['CDP Map', { priority: 74, agentId: 'karthik', domain: 'connectivity_zoning', profile: 'drawing', isDrawing: true, keywords: ['zoning', 'residential', 'buffer', 'lake', 'rajakaluve', 'road', 'widening'] }],
+  ['Village Map / ADLR / Survey Sketch', { priority: 68, agentId: 'karthik', domain: 'connectivity_zoning', profile: 'drawing', isDrawing: true, keywords: ['survey', 'nala', 'lake', 'kharab', 'boundary', 'road', 'map'] }],
+  ['Structural Stability / Engineer Certificate', { priority: 71, agentId: 'sana', domain: 'engineering_safety', profile: 'specs', keywords: ['structural', 'seismic', 'wind', 'engineer', 'license', 'validity', 'safety'] }],
+  ['Technical / Project Specifications', { priority: 73, agentId: 'riya', domain: 'project_specs', profile: 'specs', keywords: ['structure', 'mivan', 'flooring', 'electrical', 'lift', 'plumbing', 'fire', 'dg', 'ev'] }],
+  ['Unit Break-up / Area Statement', { priority: 72, agentId: 'riya', domain: 'buyer_advisory', profile: 'specs', keywords: ['bhk', 'carpet', 'built-up', 'units', 'floor', 'area'] }],
+  ['Amenities & Common Area Details', { priority: 73, agentId: 'sharon', domain: 'amenities_common', profile: 'specs', keywords: ['clubhouse', 'pool', 'gym', 'play', 'parking', 'common', 'sqft', 'sqm'] }],
+  ['Project Brochure', { priority: 70, agentId: 'riya', domain: 'project_specs', profile: 'specs', keywords: ['amenity', 'specification', 'distance', 'tower', 'possession', 'brand'] }],
+  ['Balance Sheet', { priority: 58, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['borrowings', 'equity', 'reserves', 'inventory', 'liabilities', 'assets', 'debt'] }],
+  ['Profit & Loss Statement', { priority: 57, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['revenue', 'profit', 'loss', 'finance cost', 'tax', 'turnover'] }],
+  ['Cash Flow Statement', { priority: 56, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['operating', 'investing', 'financing', 'cash', 'equivalent'] }],
+  ['Auditor Report', { priority: 60, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['qualified', 'emphasis', 'going concern', 'contingent', 'litigation', 'default', 'loan'] }],
+  ['Director Report', { priority: 50, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['director', 'risk', 'litigation', 'dividend', 'subsidiary'] }],
+  ['Financial Statement', { priority: 56, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['borrowings', 'profit', 'loss', 'assets', 'liabilities'] }],
+  ['Income Tax Return (ITR)', { priority: 48, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['assessment year', 'total income', 'tax', 'acknowledgement'] }],
+  ['Payment / Fee Receipt', { priority: 46, agentId: 'simran', domain: 'promoter_financials', profile: 'financial', keywords: ['amount', 'paid', 'challan', 'receipt', 'bbmp', 'bescom', 'bwssb'] }],
+  ['Property Tax Receipt', { priority: 46, agentId: 'sana', domain: 'land_title', profile: 'financial', keywords: ['tax', 'pid', 'khata', 'paid', 'year'] }],
+  ['Water Tax / Bill', { priority: 45, agentId: 'sana', domain: 'noc_clearance', profile: 'financial', keywords: ['water', 'bill', 'meter', 'bwssb', 'paid'] }],
+  ['Other Document', { priority: 52, agentId: 'riya', domain: 'buyer_advisory', profile: 'generic', keywords: [] }],
 ]);
 
 const SKIP_RERA_DOC_TYPES = new Set([
@@ -137,6 +178,49 @@ const SKIP_RERA_DOC_TYPES = new Set([
   BROKEN_FILE_LABEL,
 ]);
 
+const DEEP_SKIP_RERA_DOC_TYPES = new Set([
+  'Not Applicable / Not Available',
+  BROKEN_FILE_LABEL,
+]);
+
+const DRAWING_DOC_TYPES = new Set([
+  'Master Plan',
+  'Floor Plan',
+  'Individual Floor Plan',
+  'STP Drawing / Report',
+  'Elevation Drawing',
+  'CDP Map',
+  'Village Map / ADLR / Survey Sketch',
+]);
+
+export function normalizeFactKey(raw) {
+  return String(raw ?? 'general.insight')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '') || 'general.insight';
+}
+
+function allocateFactId({ projectId, entityId, factKey, sourcePage = null, usedFactIds = null, deep = false }) {
+  const normKey = normalizeFactKey(factKey);
+  if (!deep) {
+    return makeFactId(projectId, entityId, normKey);
+  }
+  const pageScope = sourcePage ? `${entityId}::p${sourcePage}` : entityId;
+  let candidate = makeFactId(projectId, pageScope, normKey);
+  if (!usedFactIds || !usedFactIds.has(candidate)) {
+    usedFactIds?.add(candidate);
+    return candidate;
+  }
+  let seq = 2;
+  while (usedFactIds.has(candidate)) {
+    candidate = makeFactId(projectId, pageScope, `${normKey}#${seq}`);
+    seq++;
+  }
+  usedFactIds.add(candidate);
+  return candidate;
+}
+
 export function normalizeFactRow(raw = {}) {
   const verdictRaw = String(raw.verdict || 'INFO').trim().toUpperCase();
   const verdict = VALID_VERDICTS.has(verdictRaw) ? verdictRaw : 'INFO';
@@ -149,10 +233,7 @@ export function normalizeFactRow(raw = {}) {
 
   const projectId = String(raw.project_id ?? raw.projectId ?? '').trim();
   const entityId = String(raw.entity_id ?? raw.entityId ?? 'project').trim() || 'project';
-  const factKey = String(raw.fact_key ?? raw.factKey ?? 'general.insight')
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9._-]+/g, '_');
+  const factKey = normalizeFactKey(raw.fact_key ?? raw.factKey ?? 'general.insight');
   const factId = String(raw.fact_id ?? raw.factId ?? '').trim() || makeFactId(projectId, entityId, factKey);
 
   let structuredJson = raw.structured_json ?? raw.structuredJson ?? '{}';
@@ -266,9 +347,9 @@ export function buildProjectIntelSummaries(rows = []) {
     if (row.proof_image_ref) entry.proof_crops_count++;
 
     const tag = `[${row.verdict}] ${row.hud_headline}`;
-    if (row.domain === 'geo_hazard' || row.domain === 'geo') entry.geoFlags.push(tag);
-    else if (['vaastu', 'room_usability', 'floor_plan'].includes(row.domain)) entry.vaastuRoomFlags.push(tag);
-    else if (['noc_clearance', 'land_title', 'noc_legal'].includes(row.domain)) entry.nocLegalFlags.push(tag);
+    if (['geo_hazard', 'geo', 'connectivity_zoning'].includes(row.domain)) entry.geoFlags.push(tag);
+    else if (['vaastu', 'room_usability', 'floor_plan', 'tower_floor_plate'].includes(row.domain)) entry.vaastuRoomFlags.push(tag);
+    else if (['noc_clearance', 'land_title', 'noc_legal', 'approvals_permits', 'engineering_safety'].includes(row.domain)) entry.nocLegalFlags.push(tag);
     else entry.siteFinanceFlags.push(tag);
 
     const priorityScore =
@@ -844,8 +925,631 @@ export function extractDeterministicSiteInsights({ projectId, projectName, tier,
     );
   }
 
+  // 4. FSI / FAR, Ground Coverage & Built-Up Area (`sharon`, `master_plan`)
+  const fsiAllowed = numeric(p.fsi_allowed);
+  const fsiConsumed = numeric(p.fsi_consumed);
+  const groundCovPct = numeric(p.ground_coverage_pct);
+  const totalBuaSqm = numeric(p.total_built_up_area_sqm);
+  if (Number.isFinite(fsiAllowed) || Number.isFinite(fsiConsumed) || Number.isFinite(groundCovPct) || Number.isFinite(totalBuaSqm)) {
+    const buaSqft = Number.isFinite(totalBuaSqm) && totalBuaSqm > 0 ? Math.round(totalBuaSqm * 10.7639) : null;
+    const fsiRatio = Number.isFinite(fsiAllowed) && fsiAllowed > 0 && Number.isFinite(fsiConsumed) ? Math.round((fsiConsumed / fsiAllowed) * 100) : null;
+    const verdict =
+      (Number.isFinite(groundCovPct) && groundCovPct > 35) || (Number.isFinite(fsiRatio) && fsiRatio > 105)
+        ? 'WATCH'
+        : Number.isFinite(groundCovPct) && groundCovPct <= 25
+          ? 'GOOD'
+          : 'INFO';
+    rows.push(
+      normalizeFactRow({
+        project_id: projectId,
+        project_name: projectName,
+        tier,
+        entity_type: 'project',
+        entity_id: 'project_metrics',
+        entity_label: 'FSI, Ground Coverage & Built-Up Area',
+        agent_id: 'sharon',
+        domain: 'master_plan',
+        fact_key: 'site.fsi_and_ground_coverage',
+        question_intents: 'fsi|far|ground coverage|built up area|footprint|open land|density',
+        verdict,
+        severity: verdict === 'WATCH' ? 2 : 1,
+        confidence: 0.96,
+        structured_json: {
+          fsi_allowed: Number.isFinite(fsiAllowed) ? fsiAllowed : null,
+          fsi_consumed: Number.isFinite(fsiConsumed) ? fsiConsumed : null,
+          fsi_utilization_pct: fsiRatio,
+          ground_coverage_pct: Number.isFinite(groundCovPct) ? groundCovPct : null,
+          total_built_up_area_sqm: Number.isFinite(totalBuaSqm) ? totalBuaSqm : null,
+          total_built_up_area_sqft: buaSqft,
+        },
+        hud_headline: `FSI ${Number.isFinite(fsiConsumed) ? fsiConsumed : '?'}/${Number.isFinite(fsiAllowed) ? fsiAllowed : '?'} · ${Number.isFinite(groundCovPct) ? `${groundCovPct}%` : '?'} ground cover`.slice(0, 64),
+        spoken_answer: [
+          Number.isFinite(fsiAllowed) || Number.isFinite(fsiConsumed)
+            ? `${projectName} consumes FSI ${Number.isFinite(fsiConsumed) ? fsiConsumed : 'unknown'} against ${Number.isFinite(fsiAllowed) ? fsiAllowed : 'unknown'} allowed${fsiRatio !== null ? ` (${fsiRatio}% utilized)` : ''}.`
+            : '',
+          Number.isFinite(groundCovPct) ? `Tower footprints cover ${groundCovPct}% of the land parcel.` : '',
+          buaSqft ? `Total built-up area is ${buaSqft.toLocaleString()} sqft (${Math.round(totalBuaSqm).toLocaleString()} sqm).` : '',
+        ].filter(Boolean).join(' '),
+        buyer_verify_q: Number.isFinite(fsiRatio) && fsiRatio > 100
+          ? 'Verify premium FAR payment and BBMP sanction covering consumed FSI above base limit.'
+          : 'Cross-check FSI and ground coverage against the approved Plan Sanction drawing.',
+        proof_worth_showing: false,
+        source_type: 'api_record',
+        source_doc_id: projectId,
+      }),
+    );
+  }
+
+  // 5. Clubhouse & Gated Community (`sharon`, `amenities_common`)
+  const clubhouseSqm = numeric(p.clubhouse_area_sqm);
+  const hasClubhouse = typeof p.clubhouse === 'boolean' ? p.clubhouse : null;
+  const isGated = typeof p.is_gated_community === 'boolean' ? p.is_gated_community : null;
+  if ((Number.isFinite(clubhouseSqm) && clubhouseSqm > 0) || hasClubhouse !== null || isGated !== null) {
+    const clubhouseSqft = Number.isFinite(clubhouseSqm) && clubhouseSqm > 0 ? Math.round(clubhouseSqm * 10.7639) : null;
+    const sqftPerUnit = clubhouseSqft && Number.isFinite(totalUnits) && totalUnits > 0 ? Math.round(clubhouseSqft / totalUnits) : null;
+    const verdict = sqftPerUnit !== null ? (sqftPerUnit >= 80 ? 'GOOD' : sqftPerUnit < 40 ? 'WATCH' : 'INFO') : hasClubhouse === true ? 'GOOD' : 'INFO';
+    rows.push(
+      normalizeFactRow({
+        project_id: projectId,
+        project_name: projectName,
+        tier,
+        entity_type: 'project',
+        entity_id: 'project_metrics',
+        entity_label: 'Clubhouse & Gated Setup',
+        agent_id: 'sharon',
+        domain: 'amenities_common',
+        fact_key: 'amenities.clubhouse_and_gated',
+        question_intents: 'clubhouse|clubhouse size|amenities|gated community|sqft per unit|crowding',
+        verdict,
+        severity: verdict === 'GOOD' || verdict === 'WATCH' ? 2 : 1,
+        confidence: 0.95,
+        structured_json: {
+          has_clubhouse: hasClubhouse,
+          clubhouse_area_sqm: Number.isFinite(clubhouseSqm) ? clubhouseSqm : null,
+          clubhouse_area_sqft: clubhouseSqft,
+          clubhouse_sqft_per_unit: sqftPerUnit,
+          is_gated_community: isGated,
+        },
+        hud_headline: clubhouseSqft
+          ? `Clubhouse ${clubhouseSqft.toLocaleString()} sqft${sqftPerUnit ? ` (${sqftPerUnit}/unit)` : ''}`.slice(0, 64)
+          : `${hasClubhouse ? 'Clubhouse included' : 'Clubhouse unconfirmed'}${isGated ? ' · Gated' : ''}`.slice(0, 64),
+        spoken_answer: [
+          clubhouseSqft
+            ? `${projectName} includes a ${clubhouseSqft.toLocaleString()} sqft clubhouse (${Math.round(clubhouseSqm).toLocaleString()} sqm)${sqftPerUnit ? `, working out to ~${sqftPerUnit} sqft per unit across ${totalUnits} homes` : ''}.`
+            : hasClubhouse === true
+              ? `${projectName} lists a clubhouse, though its exact area isn't recorded in the project summary.`
+              : hasClubhouse === false
+                ? `${projectName} does not list a dedicated clubhouse in project metadata.`
+                : '',
+          isGated === true ? 'Configured as a gated community.' : isGated === false ? 'Not marked as a gated community.' : '',
+        ].filter(Boolean).join(' '),
+        buyer_verify_q: 'Confirm whether clubhouse membership and fit-out charges are included or billed separately in the ATS.',
+        proof_worth_showing: false,
+        source_type: 'api_record',
+        source_doc_id: projectId,
+      }),
+    );
+  }
+
+  // 6. Climate, Sunlight & Altitude (`karthik`, `connectivity_zoning`)
+  const sunHours = numeric(p.avg_annual_direct_sun_hours);
+  const summerAlt = numeric(p.summer_noon_sun_altitude_deg);
+  const winterAlt = numeric(p.winter_noon_sun_altitude_deg);
+  const altitudeM = numeric(p.city_altitude_m);
+  const climateZone = p.city_climate_zone ? String(p.city_climate_zone).trim() : '';
+  if (Number.isFinite(sunHours) || Number.isFinite(summerAlt) || Number.isFinite(winterAlt) || Number.isFinite(altitudeM) || climateZone) {
+    rows.push(
+      normalizeFactRow({
+        project_id: projectId,
+        project_name: projectName,
+        tier,
+        entity_type: 'project',
+        entity_id: 'project_climate',
+        entity_label: 'Climate, Sunlight & Solar Angles',
+        agent_id: 'karthik',
+        domain: 'connectivity_zoning',
+        fact_key: 'geo.climate_and_sunlight',
+        question_intents: 'sunlight|climate|heat|sun altitude|summer sun|winter sun|altitude|microclimate',
+        verdict: 'INFO',
+        severity: 1,
+        confidence: 0.9,
+        structured_json: {
+          avg_annual_direct_sun_hours: Number.isFinite(sunHours) ? sunHours : null,
+          summer_noon_sun_altitude_deg: Number.isFinite(summerAlt) ? summerAlt : null,
+          winter_noon_sun_altitude_deg: Number.isFinite(winterAlt) ? winterAlt : null,
+          city_altitude_m: Number.isFinite(altitudeM) ? altitudeM : null,
+          city_climate_zone: climateZone || null,
+          satellite_image_date: p.satellite_image_date || null,
+        },
+        hud_headline: `${climateZone || 'Site climate'}${Number.isFinite(sunHours) ? ` · ${Math.round(sunHours)} sun hrs/yr` : ''}`.slice(0, 64),
+        spoken_answer: [
+          climateZone ? `${projectName} sits in a ${climateZone} climate zone` : `${projectName} climate profile`,
+          Number.isFinite(altitudeM) ? `at ~${Math.round(altitudeM)} m elevation` : '',
+          Number.isFinite(sunHours) ? `receiving ~${Math.round(sunHours)} direct sun hours annually` : '',
+          Number.isFinite(summerAlt) && Number.isFinite(winterAlt)
+            ? `(noon solar altitude ${summerAlt}° summer / ${winterAlt}° winter, favoring shaded north-facing glass and deep balconies on west/south faces).`
+            : '.',
+        ].filter(Boolean).join(' ').replace(' .', '.'),
+        buyer_verify_q: '',
+        proof_worth_showing: false,
+        source_type: 'api_record',
+        source_doc_id: projectId,
+      }),
+    );
+  }
+
+  // 7. Project Scale, GDC & Phases (`simran`, `promoter_financials`)
+  const gdcCrore = numeric(p.estimated_gdc_crore);
+  const totalPhases = numeric(p.total_phases);
+  const avgUnitSqm = numeric(p.avg_unit_size_sqm);
+  const bhkTypes = Array.isArray(p.bhk_types_offered) ? p.bhk_types_offered : p.bhk_types_offered ? [String(p.bhk_types_offered)] : [];
+  if (Number.isFinite(gdcCrore) || Number.isFinite(avgUnitSqm) || (Number.isFinite(totalPhases) && totalPhases > 1) || bhkTypes.length > 0) {
+    const avgUnitSqft = Number.isFinite(avgUnitSqm) && avgUnitSqm > 0 ? Math.round(avgUnitSqm * 10.7639) : null;
+    const gdcPerUnitLakhs = Number.isFinite(gdcCrore) && Number.isFinite(totalUnits) && totalUnits > 0
+      ? Math.round((gdcCrore * 100) / totalUnits)
+      : null;
+    rows.push(
+      normalizeFactRow({
+        project_id: projectId,
+        project_name: projectName,
+        tier,
+        entity_type: 'project',
+        entity_id: 'project_metrics',
+        entity_label: 'Project Scale, GDC & Unit Sizing',
+        agent_id: 'simran',
+        domain: 'promoter_financials',
+        fact_key: 'finance.project_scale_gdc',
+        question_intents: 'project size|gdc|development value|avg unit size|bhk types|phases|ticket size',
+        verdict: 'INFO',
+        severity: 1,
+        confidence: 0.9,
+        structured_json: {
+          estimated_gdc_crore: Number.isFinite(gdcCrore) ? gdcCrore : null,
+          implied_gdc_lakhs_per_unit: gdcPerUnitLakhs,
+          total_phases: Number.isFinite(totalPhases) ? totalPhases : null,
+          avg_unit_size_sqm: Number.isFinite(avgUnitSqm) ? avgUnitSqm : null,
+          avg_unit_size_sqft: avgUnitSqft,
+          bhk_types_offered: bhkTypes,
+        },
+        hud_headline: [
+          Number.isFinite(gdcCrore) ? `Est. GDC ₹${gdcCrore} Cr` : '',
+          avgUnitSqft ? `Avg ${avgUnitSqft} sqft` : '',
+          Number.isFinite(totalPhases) && totalPhases > 1 ? `${totalPhases} phases` : '',
+        ].filter(Boolean).join(' · ').slice(0, 64) || 'Project scale summary',
+        spoken_answer: [
+          Number.isFinite(gdcCrore) ? `Estimated gross development cost is ₹${gdcCrore} Cr${gdcPerUnitLakhs ? ` (~₹${gdcPerUnitLakhs}L/unit)` : ''}.` : '',
+          avgUnitSqft ? `Average unit size is ${avgUnitSqft} sqft (${Math.round(avgUnitSqm)} sqm).` : '',
+          bhkTypes.length ? `Configurations offered: ${bhkTypes.join(', ')}.` : '',
+          Number.isFinite(totalPhases) ? `Planned across ${totalPhases} phase${totalPhases === 1 ? '' : 's'}.` : '',
+        ].filter(Boolean).join(' '),
+        buyer_verify_q: Number.isFinite(totalPhases) && totalPhases > 1
+          ? 'Verify which amenities and land share belong exclusively to your phase vs shared across future phases.'
+          : '',
+        proof_worth_showing: false,
+        source_type: 'api_record',
+        source_doc_id: projectId,
+      }),
+    );
+  }
+
+  // 8. Construction System & Project Type (`riya`, `project_specs`)
+  const constructionType = p.construction_type ? String(p.construction_type).trim() : '';
+  const projectType = p.project_type ? String(p.project_type).trim() : '';
+  const projectCategory = p.project_category ? String(p.project_category).trim() : '';
+  const projectStatus = p.project_status ? String(p.project_status).trim() : '';
+  if (constructionType || projectType || projectCategory || projectStatus) {
+    rows.push(
+      normalizeFactRow({
+        project_id: projectId,
+        project_name: projectName,
+        tier,
+        entity_type: 'project',
+        entity_id: 'project_metrics',
+        entity_label: 'Construction System & Project Classification',
+        agent_id: 'riya',
+        domain: 'project_specs',
+        fact_key: 'project.construction_and_specs',
+        question_intents: 'mivan|rcc|construction type|project status|category|apartment|villa|floors',
+        verdict: 'INFO',
+        severity: 1,
+        confidence: 0.94,
+        structured_json: {
+          construction_type: constructionType || null,
+          project_type: projectType || null,
+          project_category: projectCategory || null,
+          project_status: projectStatus || null,
+          total_floors_min: Number.isFinite(numeric(p.total_floors_min)) ? numeric(p.total_floors_min) : null,
+          total_floors_max: Number.isFinite(maxFloors) ? maxFloors : null,
+        },
+        hud_headline: [constructionType || projectType || projectCategory, projectStatus].filter(Boolean).join(' · ').slice(0, 64) || 'Project classification',
+        spoken_answer: [
+          `${projectName} is classified as ${[projectCategory, projectType].filter(Boolean).join(' ') || 'residential'}`,
+          projectStatus ? `(status: ${projectStatus})` : '',
+          constructionType ? `using ${constructionType} construction.` : '.',
+        ].filter(Boolean).join(' ').replace(' .', '.'),
+        buyer_verify_q: /mivan|monolithic|shear/i.test(constructionType)
+          ? 'Note: Mivan/shear-wall construction limits post-handover internal wall modifications — confirm layout flexibility.'
+          : '',
+        proof_worth_showing: false,
+        source_type: 'api_record',
+        source_doc_id: projectId,
+      }),
+    );
+  }
+
+  // 9. Detailed Milestone & RERA Validity Timeline (`sana`, `approvals_permits`)
+  const launchDate = p.launch_date || null;
+  const reraRegDate = p.rera_registration_date || null;
+  const reraExpiryDate = p.rera_expiry_date || null;
+  const firstApproval = p.rera_first_approval_date || null;
+  const commPos = p.possession_date_committed || null;
+  const revPos = p.possession_date_revised || null;
+  const expPos = p.expected_possession_date || null;
+  if (launchDate || reraRegDate || reraExpiryDate || firstApproval || commPos || revPos || expPos) {
+    const reraExpired = reraExpiryDate && Date.parse(reraExpiryDate) < Date.now() && !p.completion_certificate_obtained;
+    const targetAfterReraExpiry = reraExpiryDate && (revPos || expPos) && Date.parse(revPos || expPos) > Date.parse(reraExpiryDate);
+    const verdict = reraExpired ? 'RISK' : targetAfterReraExpiry || revPos ? 'WATCH' : 'INFO';
+    rows.push(
+      normalizeFactRow({
+        project_id: projectId,
+        project_name: projectName,
+        tier,
+        entity_type: 'project',
+        entity_id: 'project_rera_meta',
+        entity_label: 'Launch, RERA Validity & Possession Timeline',
+        agent_id: 'sana',
+        domain: 'approvals_permits',
+        fact_key: 'legal.timeline_milestones',
+        question_intents: 'launch date|rera validity|rera expiry|possession timeline|delay|completion date',
+        verdict,
+        severity: verdict === 'RISK' ? 3 : verdict === 'WATCH' ? 2 : 1,
+        confidence: 0.95,
+        structured_json: {
+          launch_date: launchDate,
+          rera_first_approval_date: firstApproval,
+          rera_registration_date: reraRegDate,
+          rera_expiry_date: reraExpiryDate,
+          possession_date_committed: commPos,
+          possession_date_revised: revPos,
+          expected_possession_date: expPos,
+          possession_started: Boolean(p.possession_started),
+          completion_certificate_obtained: Boolean(p.completion_certificate_obtained),
+        },
+        hud_headline: reraExpired
+          ? `RERA registration expired (${String(reraExpiryDate).slice(0, 10)})`
+          : `RERA valid till ${reraExpiryDate ? String(reraExpiryDate).slice(0, 10) : 'unlisted'}`.slice(0, 64),
+        spoken_answer: [
+          launchDate ? `Launched ${String(launchDate).slice(0, 10)}.` : '',
+          reraRegDate ? `RERA registered ${String(reraRegDate).slice(0, 10)}.` : '',
+          reraExpiryDate ? `RERA expiry: ${String(reraExpiryDate).slice(0, 10)}.` : '',
+          commPos ? `Committed possession: ${String(commPos).slice(0, 10)}.` : '',
+          revPos ? `Revised possession: ${String(revPos).slice(0, 10)}.` : '',
+          expPos && expPos !== commPos && expPos !== revPos ? `Expected possession: ${String(expPos).slice(0, 10)}.` : '',
+        ].filter(Boolean).join(' '),
+        buyer_verify_q: reraExpired || targetAfterReraExpiry || revPos
+          ? 'Verify the current RERA extension order and whether buyer delay compensation accrues from the original date.'
+          : '',
+        proof_worth_showing: false,
+        source_type: 'api_record',
+        source_doc_id: projectId,
+      }),
+    );
+  }
+
   return rows;
 }
+
+/**
+ * Deterministic unit-mix and per-unit-type efficiency facts (including unit types without plan images).
+ */
+export function extractDeterministicUnitTypeInsights({ projectId, projectName, tier, detail }) {
+  const unitTypes = Array.isArray(detail?.unit_types) ? detail.unit_types : [];
+  const totalInstances = Number(detail?.meta?.unit_instances_total);
+  const rows = [];
+  if (unitTypes.length === 0 && !Number.isFinite(totalInstances)) return rows;
+
+  const facingCounts = {};
+  const configs = [];
+  const efficiencies = [];
+  for (const unit of unitTypes) {
+    const label = unit.unit_type_name || unit.configuration || (unit.bedroom_count ? `${unit.bedroom_count} BHK` : 'Unit');
+    const carpetSqm = Number(unit.carpet_area_sqm);
+    const sbaSqm = Number(unit.super_built_up_area_sqm);
+    const carpetSqft = Number.isFinite(carpetSqm) && carpetSqm > 0 ? Math.round(carpetSqm * 10.7639) : null;
+    const sbaSqft = Number.isFinite(sbaSqm) && sbaSqm > 0 ? Math.round(sbaSqm * 10.7639) : null;
+    const effPct = carpetSqft && sbaSqft ? Math.round((carpetSqft / sbaSqft) * 1000) / 10 : null;
+    const facing = unit.unit_primary_facing ? String(unit.unit_primary_facing).trim() : '';
+    if (facing) facingCounts[facing] = (facingCounts[facing] || 0) + 1;
+    if (effPct !== null) efficiencies.push(effPct);
+    configs.push(label);
+
+    const entityId = unit.unit_type_id || `unit_${normalizeFactKey(label)}`;
+    rows.push(
+      normalizeFactRow({
+        project_id: projectId,
+        project_name: projectName,
+        tier,
+        entity_type: 'unit_type',
+        entity_id: entityId,
+        entity_label: [label, sbaSqft ? `${sbaSqft} sqft SBA` : '', facing ? `${facing}-facing` : ''].filter(Boolean).join(' · '),
+        agent_id: 'ananya',
+        domain: 'room_usability',
+        fact_key: 'unit.metrics_summary',
+        question_intents: 'carpet area|super built up|efficiency|loading|bathrooms|balcony|foyer|facing|bhk',
+        verdict: effPct !== null ? (effPct < 60 ? 'WATCH' : effPct >= 70 ? 'GOOD' : 'INFO') : 'INFO',
+        severity: effPct !== null && (effPct < 60 || effPct >= 70) ? 2 : 1,
+        confidence: 0.96,
+        structured_json: {
+          unit_type_id: unit.unit_type_id || null,
+          configuration: unit.configuration || null,
+          bedroom_count: unit.bedroom_count ?? null,
+          bathroom_count: unit.bathroom_count ?? null,
+          balcony_count: unit.balcony_count ?? null,
+          foyer: unit.foyer ?? null,
+          primary_facing: facing || null,
+          carpet_sqft: carpetSqft,
+          sba_sqft: sbaSqft,
+          carpet_to_sba_pct: effPct,
+          has_floor_plan_image: Boolean(unit?.floor_plan_media?.floor_plan_image_id),
+        },
+        hud_headline: `${label}${effPct !== null ? ` · ${effPct}% carpet eff.` : carpetSqft ? ` · ${carpetSqft} sqft carpet` : ''}`.slice(0, 64),
+        spoken_answer: [
+          `${label}${facing ? ` (${facing}-facing)` : ''}:`,
+          carpetSqft ? `${carpetSqft} sqft carpet` : 'carpet unlisted',
+          sbaSqft ? `vs ${sbaSqft} sqft SBA${effPct !== null ? ` (${effPct}% efficiency)` : ''}.` : '.',
+          [
+            unit.bedroom_count ? `${unit.bedroom_count} bed` : '',
+            unit.bathroom_count ? `${unit.bathroom_count} bath` : '',
+            unit.balcony_count !== null && unit.balcony_count !== undefined ? `${unit.balcony_count} balcony` : '',
+            unit.foyer === true ? 'has foyer' : unit.foyer === false ? 'no foyer' : '',
+          ].filter(Boolean).join(', '),
+        ].filter(Boolean).join(' ').replace(' .', '.'),
+        buyer_verify_q: effPct !== null && effPct < 60
+          ? 'Verify exact RERA carpet area vs balcony/exclusive area and super built-up loading breakup.'
+          : '',
+        proof_worth_showing: false,
+        source_type: 'api_record',
+        source_doc_id: unit.unit_type_id || projectId,
+      }),
+    );
+  }
+
+  const avgEff = efficiencies.length ? Math.round((efficiencies.reduce((a, b) => a + b, 0) / efficiencies.length) * 10) / 10 : null;
+  rows.push(
+    normalizeFactRow({
+      project_id: projectId,
+      project_name: projectName,
+      tier,
+      entity_type: 'project',
+      entity_id: 'unit_mix',
+      entity_label: 'Unit Mix & Inventory Summary',
+      agent_id: 'riya',
+      domain: 'buyer_advisory',
+      fact_key: 'inventory.unit_mix_summary',
+      question_intents: 'unit mix|configurations|bhk options|facing options|inventory|carpet efficiency',
+      verdict: 'INFO',
+      severity: 1,
+      confidence: 0.96,
+      structured_json: {
+        unit_types_count: unitTypes.length,
+        unit_instances_total: Number.isFinite(totalInstances) ? totalInstances : null,
+        configurations: configs,
+        facing_counts: facingCounts,
+        avg_carpet_to_sba_pct: avgEff,
+        units_with_floor_plan_image: unitTypes.filter((u) => Boolean(u?.floor_plan_media?.floor_plan_image_id)).length,
+      },
+      hud_headline: `${unitTypes.length} unit types${Number.isFinite(totalInstances) ? ` · ${totalInstances} tracked units` : ''}`.slice(0, 64),
+      spoken_answer: `${projectName} catalogs ${unitTypes.length} unit types (${configs.slice(0, 6).join(', ')}${configs.length > 6 ? ', ...' : ''})${Number.isFinite(totalInstances) ? ` across ${totalInstances} tracked unit instances` : ''}${avgEff !== null ? `, averaging ${avgEff}% carpet-to-SBA efficiency` : ''}.`,
+      buyer_verify_q: '',
+      proof_worth_showing: false,
+      source_type: 'api_record',
+      source_doc_id: projectId,
+    }),
+  );
+
+  return rows;
+}
+
+const DEEP_FLOOR_PLAN_SYSTEM_PROMPT = `You are Ananya, Gruha's Principal Residential Architect & Vaastu Specialist.
+Perform an EXHAUSTIVE audit of this single-unit residential floor plan for multi-agent retrieval. Extract EVERY distinct, factual, buyer-useful atomic insight visible on this drawing (typically 8 to 15 findings — zero filler, zero repetition!).
+
+CHECK ALL OF THESE:
+1. COMPASS FIRST: If NO printed North arrow / compass rose exists, set "compass_present": false and emit "vaastu.compass_verified" (verdict "MISSING", proof_worth_showing false) — DO NOT guess NE/SE/SW/NW directions! If present, compute true quadrants relative to the printed North arrow.
+2. VAASTU (domain: "vaastu"): main entrance quadrant & door swing, kitchen zone & cooking facing, EACH toilet/washroom quadrant, Master Bedroom zone, pooja/balcony zones, center (Brahmasthana) obstructions.
+3. EVERY ROOM DIMENSION & ERGONOMICS (domain: "room_usability"): quote exact printed dimensions for Master Bedroom, Bedroom 2, Bedroom 3 (and 4 if present), Living/Dining hall, Kitchen, Utility balcony, Sit-out balconies (flag narrow <4'0" vs deep >=4'9"), Toilets (flag tiny <4'6"x7'0" or windowless/unventilated), Foyer privacy, Passage/corridor dead-space ratio, Walk-in wardrobe/dresser walls, Study/Puja/Maid room, Shared party walls, Plumbing shaft grouping, Cross-ventilation & daylight paths.
+4. VISUAL PROOF: Set "proof_worth_showing": true with generous [ymin, xmin, ymax, xmax] (0..1000 ints, typically 160..450 wide/tall) framing the exact room walls, label, and printed dimension!
+5. Use distinct canonical snake/dot fact_keys per finding (e.g. vaastu.compass_verified, vaastu.entrance_quadrant, vaastu.kitchen_placement, vaastu.toilet_master, vaastu.toilet_common, vaastu.master_bedroom_zone, room.master_bedroom_size, room.bedroom_2_size, room.bedroom_3_size, room.living_dining_layout, room.kitchen_utility_flow, room.balcony_depth, room.foyer_privacy, room.corridor_efficiency, room.ventilation_and_daylight, room.shafts_and_dead_space).
+
+Return JSON:
+{
+  "compass_present": boolean,
+  "north_points_to": "string or null",
+  "findings": [
+    {
+      "fact_key": "domain_prefix.specific_slug",
+      "domain": "vaastu | room_usability",
+      "question_intents": "pipe|separated|buyer|keywords",
+      "verdict": "GOOD | WATCH | RISK | INFO | MISSING",
+      "severity": 1 | 2 | 3,
+      "confidence": 0.0,
+      "structured_data": {},
+      "hud_headline": "string <= 60 chars",
+      "spoken_answer": "2-3 concise grounded sentences quoting exact printed numbers/labels",
+      "buyer_verify_q": "string (empty if GOOD)",
+      "proof_worth_showing": boolean,
+      "bbox_norm": [ymin, xmin, ymax, xmax],
+      "proof_excerpt": "exact printed label/dimension inside box",
+      "proof_caption": "customer-facing caption"
+    }
+  ]
+}`;
+
+const DEEP_PROJECT_IMAGE_SYSTEM_PROMPT = `You are Sharon (Master Plan / Site Livability) and Riya (Buyer Advisory / Project Specs).
+Extract EVERY distinct, grounded, buyer-useful visual insight visible in the provided project image(s) (master plans, tower elevations, satellite images, exterior renders, or amenity photos).
+- Clearly distinguish architectural drawings/satellite photos from marketing renders/artist impressions (mark render-only visuals as verdict "INFO" with confidence <= 0.75 and note "artist impression").
+- For MASTER PLANS: extract STP/OWC/DG/transformer placement, entry/exit gates, podium traffic-free vs surface driveway, fire-tender loop, setbacks, clubhouse & pool placement, kids play area, towers/orientation, neighboring plots/roads, open space layout, sports courts, legend items.
+- For TOWER ELEVATIONS / EXTERIOR RENDERS: floor count, balcony projections, glass/facade type, ground/podium level, refuge floor cues, rooftop/parapet, tower spacing.
+- For SATELLITE IMAGES: surrounding land use, approach roads, open green parcels, nearby waterbodies/drains/dense structures/vacant plots.
+- For AMENITY PHOTO BATCHES: each attached image is labeled image_index=1..N; set "image_index" on each finding so proof cropping targets the right image! Emit distinct facts for distinct amenities/features shown (pool, gym, clubhouse lounge, kids play, amphitheatre, courts, coworking, landscaped courts, lobby, EV bays, safety features).
+
+Return JSON:
+{
+  "findings": [
+    {
+      "image_index": 1,
+      "agent_id": "sharon | riya | karthik",
+      "domain": "master_plan | amenities_common | elevation_structure | project_specs | connectivity_zoning",
+      "fact_key": "short.canonical_slug",
+      "question_intents": "pipe|separated|keywords",
+      "verdict": "GOOD | WATCH | RISK | INFO",
+      "severity": 1 | 2 | 3,
+      "confidence": 0.0,
+      "structured_data": {},
+      "hud_headline": "string <= 60 chars",
+      "spoken_answer": "1-3 crisp grounded sentences",
+      "buyer_verify_q": "string (empty if pure visual info or GOOD)",
+      "proof_worth_showing": boolean,
+      "bbox_norm": [ymin, xmin, ymax, xmax],
+      "proof_excerpt": "visible label/text if any",
+      "proof_caption": "customer-facing caption"
+    }
+  ]
+}`;
+
+const DEEP_PROFILE_CHECKLISTS = {
+  noc: `DEEP NOC / CLEARANCE CHECKLIST — extract EVERY distinct fact on these page(s):
+- Issuing authority, reference/order number, issue date, validity/expiry date, renewal status
+- Whether this is a FINAL granted NOC vs provisional/conditional NOC vs AFFIDAVIT-IN-LIEU (flag affidavit-in-lieu as RISK/WATCH!)
+- Exact sanctioned quantities: power load (kVA/MW/voltage), water supply (KLD/LPCD/source: BWSSB pipe vs borewell vs tanker vs STP treated!), sewage/STP KLD, building height (m / AMSL / floors / blocks), built-up area, DG capacity, borewell count/yield
+- Mandatory conditions & buyer cost/livability impacts (builder installing substation/transformer, rainwater harvesting, dual plumbing, solar, greenbelt %, setbacks, fire hydrants/sprinklers/refuge floor, acoustic DG)
+- Fees/deposits/receipts paid, dates, authority signatories, discrepancies vs project scale, restrictions/caveats.`,
+  legal: `DEEP LAND TITLE / DEED / JDA / AFFIDAVIT CHECKLIST — extract EVERY distinct fact on these page(s):
+- Document execution/registration number, SRO, date, parties (promoter, landowners, GPA holders, consenting witnesses)
+- Survey numbers, village/hobli/taluk, khata/PID, exact land extent (acres/guntas/sqm), boundaries (N/S/E/W), kharab land
+- JDA / Sharing Agreement: area or revenue share ratio (%), exact block/unit allocation, refundable/non-refundable security deposit, bank loan/mortgage permission, termination/arbitration clauses
+- GPA powers: can developer sell, execute sale deeds, mortgage, obtain approvals, irrevocable status?
+- Encumbrances / EC / Mortgages: bank charges, hypothecation, lis pendens, Form 15/16 period covered, release deeds
+- Relinquishment/Gift Deed: road widening area, park/CA area relinquished to BDA/BBMP/authority
+- Title Report / Advocate Opinion: chain-of-title span, missing link deeds, litigation/dispute findings, caveats, conditions before purchase
+- Form B / Non-Litigation / Section 3 Affidavit: exact sworn statements, pending cases/claims disclosed, completion date sworn, violation disclosures.`,
+  approval: `DEEP APPROVAL / LICENSE / RERA ORDER CHECKLIST — extract EVERY distinct fact on these page(s):
+- Registration/license/order number, issuing authority, issue date, validity/expiry/extension dates
+- Approved scope: towers/blocks, basements, stilt, podium, floors, dwelling units, FAR/FSI (base + premium), ground coverage, parking, setbacks, abutting road width
+- Special conditions, bank guarantees, civic amenity/road relinquishment conditions, phase-wise approvals
+- RERA notices, show-cause queries, penalty orders, extension reasons, corrigenda, OC/CC scope (full vs partial blocks/towers).`,
+  ats: `DEEP AGREEMENT FOR SALE (ATS) / ALLOTMENT CHECKLIST — extract EVERY distinct fact on these page(s):
+- Possession date, grace period (>6m = WATCH/RISK), force majeure definition & carve-outs
+- Delay interest compensation rate (compare to RERA SBI MCLR+2% parity), buyer default interest rate
+- Booking amount, cancellation/forfeiture %, refund timeline, transfer/assignment fees
+- Payment milestone schedule (% by excavation/plinth/slab/finishing/handover)
+- Extra/hidden charges: clubhouse, corpus fund, advance maintenance, BESCOM/BWSSB infrastructure, legal/documentation, khata, GST, stamp duty/franking, parking, floor rise, PLC, escalation clause
+- Carpet area definition & tolerance %, unilateral plan/layout/specification modification rights
+- Defect liability period (RERA 5 years?), structural warranty, association/RWA handover timeline, common area/terrace rights, escrow bank account details, arbitration/jurisdiction.`,
+  financial: `DEEP PROMOTER FINANCIALS & COST ESTIMATE CHECKLIST — extract EVERY distinct fact on these page(s):
+- Financial year / assessment year, entity name (SPV vs parent), auditor/CA/engineer name & certification date
+- Estimated project cost breakup (land cost, civil/construction cost, approvals), cost incurred vs balance to complete, Form-1/2/3/5 notes
+- Revenue, EBITDA/operating profit, net profit/loss, YoY trend, retained earnings / net worth / reserves
+- Total borrowings, secured vs unsecured debt, named banks/NBFCs/debentures, related-party loans
+- Operating cash flow, cash & bank balances, customer advances / unearned revenue, inventory/WIP, current ratio
+- Auditor report: unqualified vs qualified/adverse/emphasis-of-matter/going-concern, statutory dues arrears, tax/legal contingent liabilities, defaults
+- Receipts/ITR: filing status, amounts paid, challan date, authority.`,
+  drawing: `DEEP ARCHITECTURAL DRAWING / MAP CHECKLIST — extract EVERY distinct fact legible on this sheet:
+- Sheet title, scale, date, north arrow/compass orientation, approval stamp/signature, tower/floor label
+- Master/Site plan: entry/exit gates, vehicular vs pedestrian podium, fire-tender driveway width, setbacks (N/S/E/W), STP/OWC/WTP/DG/transformer/garbage locations & proximity to towers/kids play, clubhouse/pool/courts/open space, plot dimensions, abutting road widths
+- Basement/Parking floor plates: bay counts (standard/compact/EV/handicapped/two-wheeler/tandem), ramp/driveway widths, basement depth/levels, STP/pump/DG/panel rooms, lift & stair cores
+- Typical/Tower floor plates: units per floor, bedroom configs per core, passenger + service lift count & unit-to-lift ratio, staircase count/width/pressurization, corridor width & daylight, refuge floors, shared walls, corner/cross-ventilated stacks, garbage chute/electrical shafts
+- Elevation/Section: total building height (m), floor-to-floor height, parapet/OHT/lift room height, basement depth, podium height, facade materials
+- STP Drawing: capacity (KLD), process/technology (MBBR/SBR/MBR), tanks/stages, reuse routing, sludge handling, exhaust/venting
+- CDP/Village/ADLR/Google/Location map: zoning category, road widening marks, lake/rajakaluve/nala buffer zones, HT power lines, survey numbers, kharab land, approach roads, nearby landmarks.`,
+  specs: `DEEP TECHNICAL SPECS / STRUCTURAL / AMENITIES / BROCHURE CHECKLIST — extract EVERY distinct fact on these page(s):
+- Structural system (Mivan/RCC/shear wall/seismic zone), concrete/steel/brick specs, waterproofing
+- Registered engineer/architect name, license number, validity date, structural stability attestation
+- Finishing specs: flooring (living/bedrooms/toilets/balconies), doors/windows/glass, kitchen counter/sink, sanitary & CP brands, painting, false ceiling
+- MEP & safety specs: electrical load per unit (kW), DG backup (kW/100%?), wiring/switches, lifts (brand/count/speed/capacity), AC provision, solar/EV charging, fire fighting/sprinklers, CCTV/intercom/access control, plumbing/STP/WTP/RWH
+- Certified amenities & common areas: exact item name, count, area/dimensions, location (clubhouse/podium/terrace/tower)
+- Brochure claims: stated unit count, towers, land area, open space, distances to metro/schools/IT parks/hospitals, possession promise, awards/brands (flag marketing claims as INFO/lower confidence!).`,
+  generic: `Extract EVERY distinct, factual, buyer-useful atomic insight visible on these page(s) — dates, authorities, numbers, obligations, restrictions, flags, parties, and conditions.`,
+};
+
+function buildDeepReraDocSystemPrompt(profile = 'generic') {
+  const checklist = DEEP_PROFILE_CHECKLISTS[profile] || DEEP_PROFILE_CHECKLISTS.generic;
+  return `You are Gruha's Multi-Agent Real Estate Extraction Team:
+- karthik (geo_hazard, connectivity_zoning)
+- ananya (vaastu, room_usability, tower_floor_plate)
+- sana (noc_clearance, land_title, approvals_permits, engineering_safety)
+- sharon (master_plan, amenities_common, elevation_structure)
+- simran (finance_ats, promoter_financials)
+- riya (project_specs, buyer_advisory)
+
+Inspect the provided document page(s) EXHAUSTIVELY so downstream buyer-facing AI agents can answer hundreds of granular questions accurately without re-reading the PDF.
+Extract EVERY distinct, truthful, atomic buyer-useful finding present on these page(s) (typically 3 to 14 findings per batch — emit MORE when a page is dense with distinct clauses/specs/numbers, and 0 ONLY if a page is completely blank or a boilerplate cover/header with zero factual content).
+
+${checklist}
+
+RULES:
+- Never fabricate numbers or clauses not clearly present on the attached page(s).
+- Do NOT emit vague filler ("page shows text"). Every finding must contain concrete facts (numbers, dates, authorities, clauses, survey numbers, amounts, dimensions, conditions, risks, or missing items).
+- Use canonical dot-separated snake_case "fact_key" values specific to the finding (e.g. "noc.bescom_sanctioned_load", "noc.bescom_substation_condition", "ats.possession_grace_period", "ats.corpus_charges", "title.survey_numbers", "fin.fy23_net_profit", "fin.bank_borrowings", "parking.basement1_ev_bays", "spec.lift_brand_and_count").
+- VISUAL PROOF: Set "proof_worth_showing": true when a decisive clause, table, stamp, number, or drawing region exists on the attached image. Provide:
+  1. "source_page": exact 1-indexed page number matching the label,
+  2. "bbox_norm": [ymin, xmin, ymax, xmax] (0..1000 integers, generous enough to read full lines/labels),
+  3. "proof_excerpt": verbatim 8-to-18 word snippet copied EXACTLY as printed (for MuPDF text search lock-on!).
+
+Return JSON:
+{
+  "findings": [
+    {
+      "agent_id": "karthik | ananya | sana | sharon | simran | riya",
+      "domain": "geo_hazard | connectivity_zoning | vaastu | room_usability | tower_floor_plate | noc_clearance | land_title | approvals_permits | engineering_safety | master_plan | amenities_common | elevation_structure | finance_ats | promoter_financials | project_specs | buyer_advisory",
+      "fact_key": "category.specific_slug",
+      "question_intents": "pipe|separated|buyer|search|terms",
+      "verdict": "GOOD | WATCH | RISK | INFO | MISSING",
+      "severity": 1 | 2 | 3,
+      "confidence": 0.0,
+      "structured_data": {},
+      "hud_headline": "string <= 60 chars",
+      "spoken_answer": "1-3 concise sentences quoting exact numbers, dates, clauses, or authorities",
+      "buyer_verify_q": "actionable verification question (empty if GOOD or pure factual record)",
+      "proof_worth_showing": boolean,
+      "source_page": 1,
+      "bbox_norm": [ymin, xmin, ymax, xmax],
+      "proof_excerpt": "exact verbatim text snippet from the page",
+      "proof_caption": "clear customer-facing caption"
+    }
+  ]
+}`;
+}
+
+const DEEP_SYNTHESIS_SYSTEM_PROMPT = `You are Riya, Gruha's Chief Buyer-Advisory & Cross-Document Reconciliation Analyst.
+You are given a structured digest of facts already extracted across ALL documents, drawings, floor plans, project images, and API metadata for ONE real estate project.
+Emit 5 to 12 HIGH-VALUE cross-document consistency & buyer-advisory findings that NO single document alone reveals:
+- Building height / floors / tower count / total units consistency across API, RERA, Plan Sanction, Fire NOC, AAI/HAL NOC, and Elevation drawings.
+- Possession / RERA expiry timeline mismatches across API, RERA Certificate, ATS, and Brochure.
+- Open space / FSI / ground coverage / STP KLD / parking counts consistency across API, Master Plan, EC/KSPCB, Basement plans, and Brochure.
+- Brochure marketing promises vs legal specs/ATS/certified amenities gaps.
+- Affidavit-in-lieu traps or missing/broken/0-byte critical annexures.
+- Promoter financial risk vs construction stage / estimated balance cost to complete.
+- Key overall buyer due-diligence checklist / top red flags & top genuine strengths.
+
+Do NOT repeat individual facts verbatim; ONLY synthesize comparisons, contradictions, confirmations, and executive buyer takeaways.
+
+Return JSON:
+{
+  "findings": [
+    {
+      "fact_key": "synthesis.specific_slug",
+      "domain": "buyer_advisory",
+      "question_intents": "pipe|separated|keywords",
+      "verdict": "GOOD | WATCH | RISK | INFO | MISSING",
+      "severity": 1 | 2 | 3,
+      "confidence": 0.0,
+      "structured_data": {},
+      "hud_headline": "string <= 60 chars",
+      "spoken_answer": "2-3 grounded sentences citing the exact documents/values compared",
+      "buyer_verify_q": "actionable question for developer/lawyer"
+    }
+  ]
+}`;
 
 const FLOOR_PLAN_SYSTEM_PROMPT = `You are Ananya, Gruha's Principal Residential Architect & Vaastu Specialist.
 Inspect the provided apartment/villa unit floor plan image and extract truthful, buyer-critical insights WITH exact normalized bounding boxes [ymin, xmin, ymax, xmax] on a 0..1000 scale for visual proof cropping.
@@ -964,14 +1668,14 @@ Return JSON:
   ]
 }`;
 
-function selectFloorPlansForProject({ detail, projectId, rootOrigin, goodByProject, badImageIds, maxPlans = 3 }) {
+function selectFloorPlansForProject({ detail, projectId, rootOrigin, goodByProject, badImageIds, maxPlans = 3, deep = false }) {
   const goodSet = goodByProject.get(projectId) || new Set();
   const candidates = [];
   const seenImageIds = new Set();
 
-  const addCandidate = ({ imageId, label, rawUrl, mimeType, unitMeta = null, basePriority = 0 }) => {
+  const addCandidate = ({ imageId, label, rawUrl, mimeType, unitMeta = null, basePriority = 0, ignoreBadList = false }) => {
     if (!imageId || !rawUrl || seenImageIds.has(imageId)) return;
-    if (badImageIds.has(imageId)) return;
+    if (!ignoreBadList && badImageIds.has(imageId)) return;
     const normMime = String(mimeType || 'image/png').split(';')[0].trim().toLowerCase();
     if (!IMAGE_MIME_TYPES.has(normMime)) return;
     let parsedUrl;
@@ -1022,6 +1726,7 @@ function selectFloorPlansForProject({ detail, projectId, rootOrigin, goodByProje
         balcony_count: unit.balcony_count,
       },
       basePriority: 50,
+      ignoreBadList: deep,
     });
   }
 
@@ -1033,11 +1738,87 @@ function selectFloorPlansForProject({ detail, projectId, rootOrigin, goodByProje
       rawUrl: img?.signed_url ?? img?.presigned_url ?? img?.signedUrl,
       mimeType: img?.content_type,
       basePriority: 20,
+      ignoreBadList: deep,
     });
   }
 
   candidates.sort((a, b) => b.priority - a.priority);
   return candidates.slice(0, Math.max(0, maxPlans));
+}
+
+function selectProjectVisualAssetsForDeep({ detail, rootOrigin, maxImages = 60 }) {
+  const p = detail?.project || {};
+  const assets = [];
+  const seenIds = new Set();
+
+  const tryBuildUrl = (raw) => {
+    if (!raw) return null;
+    try {
+      const u = new URL(raw, rootOrigin);
+      return u.origin === rootOrigin && u.pathname === '/api/public/images' ? u : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const pushAsset = ({ id, imageType, label, rawUrl, mimeType = 'image/png', priority = 10, solo = false }) => {
+    if (!id || seenIds.has(id)) return;
+    const normMime = String(mimeType || 'image/png').split(';')[0].trim().toLowerCase();
+    if (!IMAGE_MIME_TYPES.has(normMime)) return;
+    const u = tryBuildUrl(rawUrl);
+    if (!u) return;
+    seenIds.add(id);
+    assets.push({ id, imageType, label, mimeType: normMime, sourceUrl: u, priority, solo });
+  };
+
+  pushAsset({
+    id: p.master_plan_image_id,
+    imageType: 'master_plan',
+    label: 'Project Master Plan',
+    rawUrl: p.master_plan_image_signed_url ?? p.master_plan_image_url,
+    priority: 100,
+    solo: true,
+  });
+  pushAsset({
+    id: p.master_plan_3d_render_id,
+    imageType: 'master_plan_3d_render',
+    label: 'Master Plan 3D Render',
+    rawUrl: p.master_plan_3d_render_signed_url ?? p.master_plan_3d_render_url,
+    priority: 92,
+    solo: true,
+  });
+  pushAsset({
+    id: p.satellite_image_latest_id,
+    imageType: 'satellite_image',
+    label: 'Latest Satellite Image',
+    rawUrl: p.satellite_image_latest_signed_url ?? p.satellite_image_latest_url,
+    priority: 90,
+    solo: true,
+  });
+
+  for (const img of p.project_images ?? detail?.project_images ?? []) {
+    if (!img) continue;
+    const imgType = String(img.image_type || 'other').toLowerCase();
+    if (imgType === 'brochure' || imgType === 'rera_certificate') continue;
+    const id = img.project_image_id ?? img.document_id;
+    const isMaster = /master_plan/i.test(imgType);
+    const isElev = /elevation/i.test(imgType);
+    const isSat = /satellite/i.test(imgType);
+    const isExt = /exterior/i.test(imgType);
+    const isAmenity = /amenity/i.test(imgType);
+    pushAsset({
+      id,
+      imageType: imgType,
+      label: img.caption || img.title || `${imgType.replaceAll('_', ' ')} (${String(id || '').slice(0, 8)})`,
+      rawUrl: img.signed_url ?? img.presigned_url ?? img.signedUrl,
+      mimeType: img.content_type || 'image/jpeg',
+      priority: isMaster ? 99 : isElev ? 85 : isSat ? 88 : isExt ? 60 : isAmenity ? 50 : 30,
+      solo: isMaster || isElev || isSat,
+    });
+  }
+
+  assets.sort((a, b) => b.priority - a.priority);
+  return assets.slice(0, Math.max(0, maxImages));
 }
 
 function findMasterPlanAsset({ detail, reraFiles, classifiedReraIndex, rootOrigin }) {
@@ -1094,9 +1875,12 @@ function findMasterPlanAsset({ detail, reraFiles, classifiedReraIndex, rootOrigi
   return null;
 }
 
-function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, maxDocs = 8 }) {
+function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, maxDocs = 8, deep = false }) {
   const enriched = [];
+  const skipped = [];
   const presentDocTypes = new Set();
+  const skipSet = deep ? DEEP_SKIP_RERA_DOC_TYPES : SKIP_RERA_DOC_TYPES;
+  const metaMap = deep ? DEEP_RERA_DOC_META : RERA_DOC_PRIORITY;
 
   for (const file of reraFiles) {
     const indexed = classifiedReraIndex.get(file.documentId);
@@ -1109,23 +1893,34 @@ function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, 
       });
     const documentType = classified?.documentType || 'Other / Uncategorized';
     const categoryGroup = classified?.categoryGroup || 'Other / Uncategorized';
+    const cleanLabel = file.documentLabel.replace(/^RERA\s*:\s*/i, '').trim();
     presentDocTypes.add(documentType);
 
-    if (SKIP_RERA_DOC_TYPES.has(documentType)) continue;
-    if (file.fileSizeBytes !== null && file.fileSizeBytes < 256) continue;
-    if (file.contentType !== 'application/pdf' && !IMAGE_MIME_TYPES.has(file.contentType)) continue;
+    if (skipSet.has(documentType)) {
+      skipped.push({ ...file, cleanLabel, documentType, categoryGroup, skipReason: documentType });
+      continue;
+    }
+    if (file.fileSizeBytes !== null && file.fileSizeBytes < 256) {
+      skipped.push({ ...file, cleanLabel, documentType, categoryGroup, skipReason: 'Empty / tiny file (<256 B)' });
+      continue;
+    }
+    if (file.contentType !== 'application/pdf' && !IMAGE_MIME_TYPES.has(file.contentType)) {
+      skipped.push({ ...file, cleanLabel, documentType, categoryGroup, skipReason: `Unsupported mime: ${file.contentType}` });
+      continue;
+    }
 
-    let meta = RERA_DOC_PRIORITY.get(documentType);
-    // Boost affidavits that explicitly mention BESCOM/BWSSB/NOC/Fire/JDA in their filename!
-    const cleanLabel = file.documentLabel.replace(/^RERA\s*:\s*/i, '').trim();
+    let meta = metaMap.get(documentType);
     let bonus = 0;
     if (/\b(bescom|bwssb|noc|fire|airport|aai|hal|ec|mortgage|litigation|ats|sale_agreement|rera_reply)\b/i.test(cleanLabel)) {
       bonus += 7;
     }
-    if (!meta && /\b(noc|clearance|approval|sanction|affidavit|agreement|title|deed)\b/i.test(cleanLabel)) {
-      meta = { priority: 68, agentId: 'sana', domain: 'noc_clearance', keywords: ['noc', 'valid', 'approval', 'condition'] };
+    if (!meta && (deep || /\b(noc|clearance|approval|sanction|affidavit|agreement|title|deed)\b/i.test(cleanLabel))) {
+      meta = { priority: deep ? 52 : 68, agentId: deep ? 'riya' : 'sana', domain: deep ? 'buyer_advisory' : 'noc_clearance', profile: 'generic', keywords: ['noc', 'valid', 'approval', 'condition'] };
     }
-    if (!meta) continue;
+    if (!meta) {
+      skipped.push({ ...file, cleanLabel, documentType, categoryGroup, skipReason: 'Unprioritized in standard mode' });
+      continue;
+    }
 
     enriched.push({
       ...file,
@@ -1135,11 +1930,21 @@ function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, 
       priority: meta.priority + bonus,
       defaultAgentId: meta.agentId,
       defaultDomain: meta.domain,
-      keywords: meta.keywords,
+      promptProfile: meta.profile || 'generic',
+      isDrawing: Boolean(meta.isDrawing || DRAWING_DOC_TYPES.has(documentType)),
+      keywords: meta.keywords || [],
     });
   }
 
   enriched.sort((a, b) => b.priority - a.priority);
+
+  if (deep) {
+    return {
+      selected: enriched.slice(0, Math.max(0, maxDocs)),
+      skipped,
+      presentDocTypes,
+    };
+  }
 
   // Avoid picking 5 duplicate Sale Deeds when other NOC categories exist: allow at most 2 per documentType in pass 1.
   const selected = [];
@@ -1158,8 +1963,7 @@ function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, 
       if (!selected.includes(doc)) selected.push(doc);
     }
   }
-
-  return { selected, presentDocTypes, totalReraFiles: reraFiles.length };
+  return { selected, skipped, presentDocTypes, totalReraFiles: reraFiles.length };
 }
 
 function buildMissingCriticalNocRows({ projectId, projectName, tier, presentDocTypes, reraFiles }) {
@@ -1228,6 +2032,88 @@ function buildMissingCriticalNocRows({ projectId, projectName, tier, presentDocT
   return rows;
 }
 
+function buildReraInventoryAndSkippedRows({ projectId, projectName, tier, reraFiles, skipped = [] }) {
+  if (!Array.isArray(reraFiles) || reraFiles.length === 0) return [];
+  const rows = [];
+  const byGroup = {};
+  for (const f of reraFiles) {
+    const cls = classifyReraByFilename(f.documentLabel, { contentType: f.contentType, fileSizeBytes: f.fileSizeBytes, source: f.source });
+    const grp = cls?.categoryGroup || 'Other / Uncategorized';
+    byGroup[grp] = (byGroup[grp] || 0) + 1;
+  }
+
+  rows.push(
+    normalizeFactRow({
+      project_id: projectId,
+      project_name: projectName,
+      tier,
+      entity_type: 'project',
+      entity_id: 'rera_inventory',
+      entity_label: 'RERA Filing Completeness Inventory',
+      agent_id: 'riya',
+      domain: 'buyer_advisory',
+      fact_key: 'rera.document_inventory',
+      question_intents: 'rera documents|filing completeness|uploaded docs|missing annexures|document count',
+      verdict: 'INFO',
+      severity: 1,
+      confidence: 0.99,
+      structured_json: {
+        total_rera_files: reraFiles.length,
+        skipped_or_empty_count: skipped.length,
+        by_category_group: byGroup,
+      },
+      hud_headline: `${reraFiles.length} RERA files (${skipped.length} empty/N/A)`.slice(0, 64),
+      spoken_answer: `${projectName} has ${reraFiles.length} uploaded RERA files (${reraFiles.length - skipped.length} selected for deep inspection, ${skipped.length} empty/placeholder/unsupported). Categories: ${Object.entries(byGroup).map(([k, v]) => `${k}: ${v}`).join('; ')}.`,
+      buyer_verify_q: skipped.length > 0
+        ? 'Confirm whether any empty or N/A RERA annexures (e.g., BMRCL, CRZ, Lift, Urban Arts) are genuinely not applicable to this site.'
+        : '',
+      proof_worth_showing: false,
+      source_type: 'api_record',
+      source_doc_id: projectId,
+    }),
+  );
+
+  for (const doc of skipped) {
+    const isBroken = doc.documentType === BROKEN_FILE_LABEL || /empty|tiny/i.test(doc.skipReason || '');
+    const verdict = isBroken ? 'MISSING' : 'INFO';
+    rows.push(
+      normalizeFactRow({
+        project_id: projectId,
+        project_name: projectName,
+        tier,
+        entity_type: 'document',
+        entity_id: doc.documentId || makeFactId(projectId, 'skipped_doc', doc.cleanLabel),
+        entity_label: doc.cleanLabel,
+        agent_id: 'riya',
+        domain: 'buyer_advisory',
+        fact_key: isBroken ? 'rera.annexure_empty_or_broken' : 'rera.annexure_not_applicable',
+        question_intents: `missing document|annexure|${doc.cleanLabel.toLowerCase()}|${doc.documentType.toLowerCase()}`,
+        verdict,
+        severity: 1,
+        confidence: 0.98,
+        structured_json: {
+          document_type: doc.documentType,
+          category_group: doc.categoryGroup,
+          file_size_bytes: doc.fileSizeBytes ?? null,
+          content_type: doc.contentType || null,
+          skip_reason: doc.skipReason || '',
+        },
+        hud_headline: `${isBroken ? 'Empty/broken file' : 'N/A placeholder'}: ${doc.cleanLabel}`.slice(0, 64),
+        spoken_answer: isBroken
+          ? `${doc.cleanLabel} is uploaded in RERA as a broken/empty file (${doc.fileSizeBytes ?? 0} B, ${doc.contentType || 'unknown'}). Verify whether this statutory annexure is required or genuinely not applicable.`
+          : `${doc.cleanLabel} is marked "${doc.skipReason}" in the RERA filing (${doc.documentType}).`,
+        buyer_verify_q: isBroken
+          ? `Ask the promoter whether ${doc.cleanLabel} applies to ${projectName}, and request the valid document if applicable.`
+          : '',
+        proof_worth_showing: false,
+        source_type: 'api_record',
+        source_doc_id: doc.documentId || projectId,
+      }),
+    );
+  }
+  return rows;
+}
+
 /**
  * Coordinates Phase 1 Multi-Agent Intelligence extraction & visual proof cropping
  * across Gruha projects, persisting incremental CSV + rollup summary CSV + proof PNGs.
@@ -1263,9 +2149,9 @@ export function createProjectIntelAnalyzer({
     }
   }
 
-  async function fetchProjectDetailFull(projectId, activeCookie) {
+  async function fetchProjectDetailFull(projectId, activeCookie, { unitLimit = 100 } = {}) {
     const url = new URL(`/api/public/projects/${encodeURIComponent(projectId)}`, root);
-    url.searchParams.set('unit_limit', '50');
+    url.searchParams.set('unit_limit', String(unitLimit));
     url.searchParams.set('unit_offset', '0');
     const response = await withRetries(async () => {
       let res;
@@ -1306,14 +2192,14 @@ export function createProjectIntelAnalyzer({
         throw makeHttpError(`Asset download returned HTTP ${res.status}`, res.status, parseRetryAfterMs(res.headers?.get?.('retry-after')));
       }
       if (!res.ok) return { response: res, bytes: null };
-      if (Number(res.headers.get('content-length')) > MAX_DOWNLOAD_BYTES) throw makeHttpError('Asset exceeds 25 MiB download limit', 413);
+      if (Number(res.headers.get('content-length')) > MAX_DOWNLOAD_BYTES) throw makeHttpError('Asset exceeds 40 MiB download limit', 413);
       let bytes;
       try {
         bytes = Buffer.from(await res.arrayBuffer());
       } catch {
         throw makeHttpError('Asset download body interrupted', 503);
       }
-      if (bytes.length > MAX_DOWNLOAD_BYTES) throw makeHttpError('Asset exceeds 25 MiB download limit', 413);
+      if (bytes.length > MAX_DOWNLOAD_BYTES) throw makeHttpError('Asset exceeds 40 MiB download limit', 413);
       return { response: res, bytes };
     });
 
@@ -1332,6 +2218,8 @@ export function createProjectIntelAnalyzer({
         const { detail } = await fetchProjectDetailFull(projectId, activeCookie);
         const candidates = [
           { project_image_id: detail?.project?.master_plan_image_id || 'master_plan', signed_url: detail?.project?.master_plan_image_signed_url },
+          { project_image_id: detail?.project?.master_plan_3d_render_id, signed_url: detail?.project?.master_plan_3d_render_signed_url },
+          { project_image_id: detail?.project?.satellite_image_latest_id, signed_url: detail?.project?.satellite_image_latest_signed_url },
           ...(detail?.project?.project_images ?? detail?.project_images ?? []),
           ...(detail?.project?.floor_plan_images ?? detail?.floor_plan_images ?? []),
           ...(detail?.unit_types ?? []).map((u) => ({
@@ -1365,19 +2253,56 @@ export function createProjectIntelAnalyzer({
   async function extractSingleProjectIntel({
     project,
     domainsSet,
+    mode = 'standard',
     maxPlansPerProject,
     maxDocsPerProject,
+    maxPagesPerDoc = null,
+    maxProjectImages = 60,
     activeCookie,
     floorPlanQualityIndex,
     classifiedReraIndex,
     onTokenUsage = () => {},
     onWarning = () => {},
+    onRowsBatch = null,
+    onProgress = () => {},
+    isCancelled = () => false,
   }) {
+    const deep = mode === 'deep';
     const projectId = project.projectId || project.id;
-    const { detail } = await fetchProjectDetailFull(projectId, activeCookie);
+    const { detail } = await fetchProjectDetailFull(projectId, activeCookie, { unitLimit: deep ? 200 : 100 });
     const p = detail?.project || {};
     const projectName = p.marketing_name || p.project_name || project.projectName || project.name || projectId;
     const tier = String(p.tier || detail?.meta?.tier || project.tier || '').toLowerCase();
+
+    const projectRows = [];
+    const usedFactIds = new Set();
+    const seenContentKeys = new Set();
+
+    const emitRows = async (rows) => {
+      if (!Array.isArray(rows) || rows.length === 0) return;
+      const accepted = [];
+      for (const rawRow of rows) {
+        const normalized = normalizeFactRow(rawRow);
+        if (deep) {
+          const contentKey = `${normalized.entity_id}::${normalized.source_page || ''}::${normalized.fact_key}::${normalized.hud_headline.toLowerCase()}`;
+          if (seenContentKeys.has(contentKey)) continue;
+          seenContentKeys.add(contentKey);
+        }
+        accepted.push(normalized);
+        projectRows.push(normalized);
+      }
+      if (accepted.length > 0 && onRowsBatch) {
+        await onRowsBatch(accepted);
+      }
+    };
+
+    let docsCompleted = 0;
+    let docsTotal = 0;
+    let pagesCompleted = 0;
+    let pagesTotal = 0;
+    const reportProgress = (currentStep) => {
+      onProgress({ docsCompleted, docsTotal, pagesCompleted, pagesTotal, currentStep });
+    };
 
     let reraBundle = { files: [] };
     if (domainsSet.has('noc_legal') || domainsSet.has('site')) {
@@ -1394,75 +2319,184 @@ export function createProjectIntelAnalyzer({
       }
     }
 
-    const projectRows = [];
-
-    // DOMAIN 1: Site Metrics & Master Plan (`site`)
+    // DOMAIN 1: Site Metrics, Master Plan, Elevations, Satellite & Amenities (`site`)
     if (domainsSet.has('site')) {
-      projectRows.push(...extractDeterministicSiteInsights({ projectId, projectName, tier, detail }));
+      reportProgress('Extracting site metrics & project metadata');
+      await emitRows(extractDeterministicSiteInsights({ projectId, projectName, tier, detail }));
 
-      const masterAsset = findMasterPlanAsset({
-        detail,
-        reraFiles: reraBundle.files,
-        classifiedReraIndex,
-        rootOrigin: root.origin,
-      });
+      if (deep) {
+        const visualAssets = selectProjectVisualAssetsForDeep({
+          detail,
+          rootOrigin: root.origin,
+          maxImages: maxProjectImages,
+        });
+        const soloAssets = visualAssets.filter((a) => a.solo);
+        const batchAssets = visualAssets.filter((a) => !a.solo);
+        const imageGroups = [];
+        for (const a of soloAssets) imageGroups.push([a]);
+        for (let i = 0; i < batchAssets.length; i += 5) imageGroups.push(batchAssets.slice(i, i + 5));
 
-      if (masterAsset) {
-        try {
-          const downloaded = await downloadProtectedAsset(
-            {
-              sourceUrl: masterAsset.sourceUrl,
-              mimeType: masterAsset.mimeType,
-              projectId,
-              assetId: masterAsset.id,
-              refreshType: 'project',
-            },
-            activeCookie,
-          );
+        docsTotal += imageGroups.length;
+        for (const group of imageGroups) {
+          if (isCancelled()) break;
+          const groupLabel = group.length === 1 ? group[0].label : `${group.length} project images (${group[0].imageType})`;
+          reportProgress(`Inspecting image: ${groupLabel}`);
+          try {
+            const loadedItems = [];
+            for (const asset of group) {
+              try {
+                const downloaded = await downloadProtectedAsset(
+                  { sourceUrl: asset.sourceUrl, mimeType: asset.mimeType, projectId, assetId: asset.id, refreshType: 'project' },
+                  activeCookie,
+                );
+                const norm = normalizeImageForAnalysis(downloaded.bytes, downloaded.mimeType, {
+                  maxBytes: group.length === 1 ? 4 * 1024 * 1024 : 1.5 * 1024 * 1024,
+                  maxDimension: group.length === 1 ? 2048 : 1280,
+                });
+                loadedItems.push({ asset, downloaded, norm });
+              } catch (err) {
+                onWarning(`Project image download failed (${projectName} / ${asset.label}): ${err.message}`);
+              }
+            }
+            if (loadedItems.length === 0) { docsCompleted++; continue; }
 
-          let visionBytes = downloaded.bytes;
-          let visionMime = downloaded.mimeType;
-          if (downloaded.mimeType === 'application/pdf') {
-            const inspected = extractPdfPagesForInspection(downloaded.bytes, { scanLimit: 3, maxRenderedPages: 1 });
-            visionBytes = inspected.selectedPages[0]?.image?.bytes || null;
-            visionMime = inspected.selectedPages[0]?.image?.mimeType || 'image/png';
-          } else if (IMAGE_MIME_TYPES.has(downloaded.mimeType)) {
-            const norm = normalizeImageForAnalysis(downloaded.bytes, downloaded.mimeType, { maxBytes: 4 * 1024 * 1024, maxDimension: 2000 });
-            visionBytes = norm.bytes;
-            visionMime = norm.mimeType;
-          }
-
-          if (visionBytes) {
-            const aiRes = await callGeminiJson({
-              systemInstruction: MASTER_PLAN_SYSTEM_PROMPT,
-              parts: [
-                `Project: ${projectName} (${p.total_units || '?'} units, ${p.total_towers || '?'} towers, ${p.open_space_pct || '?'}% open space). Asset: ${masterAsset.label}.`,
-                { bytes: visionBytes, mimeType: visionMime },
-              ],
+            const parts = [
+              `Project: ${projectName} (${p.total_units || '?'} units, ${p.total_towers || '?'} towers, ${p.total_floors_max || '?'} max floors, ${p.open_space_pct || '?'}% open space).`,
+            ];
+            loadedItems.forEach((item, idx) => {
+              parts.push(`Attached Visual image_index=${idx + 1} | type=${item.asset.imageType} | label=${item.asset.label}`);
+              parts.push({ bytes: item.norm.bytes, mimeType: item.norm.mimeType });
             });
+
+            const aiRes = await callGeminiJson({ systemInstruction: DEEP_PROJECT_IMAGE_SYSTEM_PROMPT, parts });
             onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
 
-            const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 2) : [];
+            const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 14) : [];
+            const batchRows = [];
             for (const f of findings) {
-              const factKey = String(f.fact_key || 'site.master_plan_layout').trim();
-              const factId = makeFactId(projectId, masterAsset.id, factKey);
-              let savedProof = null;
+              const imgIdx = Math.max(0, Math.min(loadedItems.length - 1, (Math.round(Number(f.image_index)) || 1) - 1));
+              const target = loadedItems[imgIdx];
+              const factKey = normalizeFactKey(f.fact_key || `site.${target.asset.imageType}`);
+              const factId = allocateFactId({ projectId, entityId: target.asset.id, factKey, sourcePage: 1, usedFactIds, deep: true });
               const parsedBbox = parseNormalizedBbox(f.bbox_norm);
+              let savedProof = null;
               if (f.proof_worth_showing && parsedBbox) {
                 const cropped = cropProofFromDocument({
-                  bytes: downloaded.bytes,
-                  mimeType: downloaded.mimeType,
+                  bytes: target.downloaded.bytes,
+                  mimeType: target.downloaded.mimeType,
                   pageNumber: 1,
                   bboxNorm: parsedBbox,
                   proofExcerpt: f.proof_excerpt || '',
                 });
-                if (cropped) {
-                  savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
-                }
+                if (cropped) savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
               }
+              batchRows.push({
+                fact_id: factId,
+                project_id: projectId,
+                project_name: projectName,
+                tier,
+                entity_type: 'project_image',
+                entity_id: target.asset.id,
+                entity_label: target.asset.label,
+                agent_id: f.agent_id || (target.asset.imageType === 'satellite_image' ? 'karthik' : 'sharon'),
+                domain: f.domain || (target.asset.imageType === 'satellite_image' ? 'connectivity_zoning' : /elevation/.test(target.asset.imageType) ? 'elevation_structure' : /amenity/.test(target.asset.imageType) ? 'amenities_common' : 'master_plan'),
+                fact_key: factKey,
+                question_intents: f.question_intents || `${target.asset.imageType}|site|amenities|master plan|layout`,
+                verdict: f.verdict || 'INFO',
+                severity: f.severity,
+                confidence: f.confidence ?? (target.asset.solo ? 0.82 : 0.72),
+                structured_json: {
+                  extraction_mode: 'deep',
+                  image_type: target.asset.imageType,
+                  ...(f.structured_data || {}),
+                },
+                hud_headline: f.hud_headline,
+                spoken_answer: f.spoken_answer,
+                buyer_verify_q: f.buyer_verify_q || '',
+                proof_worth_showing: Boolean(savedProof),
+                source_type: target.asset.imageType,
+                source_doc_id: target.asset.id,
+                source_page: 1,
+                crop_bbox_norm: savedProof ? parsedBbox : '',
+                proof_excerpt: f.proof_excerpt || '',
+                proof_caption: savedProof ? f.proof_caption || `${target.asset.label} proof` : '',
+                proof_image_ref: savedProof?.relPath || '',
+              });
+            }
+            await emitRows(batchRows);
+            if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
+          } catch (err) {
+            onWarning(`Project image inspection failed (${projectName} / ${groupLabel}): ${err.message}`);
+          }
+          docsCompleted++;
+        }
+      }
 
-              projectRows.push(
-                normalizeFactRow({
+      if (!deep || !domainsSet.has('noc_legal')) {
+        const masterAsset = findMasterPlanAsset({
+          detail,
+          reraFiles: reraBundle.files,
+          classifiedReraIndex,
+          rootOrigin: root.origin,
+        });
+        const alreadyInspected = deep && projectRows.some((r) => r.source_doc_id === masterAsset?.id);
+
+        if (masterAsset && !alreadyInspected) {
+          try {
+            const downloaded = await downloadProtectedAsset(
+              {
+                sourceUrl: masterAsset.sourceUrl,
+                mimeType: masterAsset.mimeType,
+                projectId,
+                assetId: masterAsset.id,
+                refreshType: 'project',
+              },
+              activeCookie,
+            );
+
+            let visionBytes = downloaded.bytes;
+            let visionMime = downloaded.mimeType;
+            if (downloaded.mimeType === 'application/pdf') {
+              const inspected = extractPdfPagesForInspection(downloaded.bytes, { scanLimit: 3, maxRenderedPages: 1 });
+              visionBytes = inspected.selectedPages[0]?.image?.bytes || null;
+              visionMime = inspected.selectedPages[0]?.image?.mimeType || 'image/png';
+            } else if (IMAGE_MIME_TYPES.has(downloaded.mimeType)) {
+              const norm = normalizeImageForAnalysis(downloaded.bytes, downloaded.mimeType, { maxBytes: 4 * 1024 * 1024, maxDimension: 2000 });
+              visionBytes = norm.bytes;
+              visionMime = norm.mimeType;
+            }
+
+            if (visionBytes) {
+              const aiRes = await callGeminiJson({
+                systemInstruction: MASTER_PLAN_SYSTEM_PROMPT,
+                parts: [
+                  `Project: ${projectName} (${p.total_units || '?'} units, ${p.total_towers || '?'} towers, ${p.open_space_pct || '?'}% open space). Asset: ${masterAsset.label}.`,
+                  { bytes: visionBytes, mimeType: visionMime },
+                ],
+              });
+              onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+
+              const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, deep ? 12 : 2) : [];
+              const batchRows = [];
+              for (const f of findings) {
+                const factKey = normalizeFactKey(f.fact_key || 'site.master_plan_layout');
+                const factId = allocateFactId({ projectId, entityId: masterAsset.id, factKey, sourcePage: 1, usedFactIds, deep });
+                let savedProof = null;
+                const parsedBbox = parseNormalizedBbox(f.bbox_norm);
+                if (f.proof_worth_showing && parsedBbox) {
+                  const cropped = cropProofFromDocument({
+                    bytes: downloaded.bytes,
+                    mimeType: downloaded.mimeType,
+                    pageNumber: 1,
+                    bboxNorm: parsedBbox,
+                    proofExcerpt: f.proof_excerpt || '',
+                  });
+                  if (cropped) {
+                    savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                  }
+                }
+
+                batchRows.push({
                   fact_id: factId,
                   project_id: projectId,
                   project_name: projectName,
@@ -1489,18 +2523,20 @@ export function createProjectIntelAnalyzer({
                   proof_excerpt: f.proof_excerpt || '',
                   proof_caption: savedProof ? f.proof_caption || `${projectName} Master Plan proof` : '',
                   proof_image_ref: savedProof?.relPath || '',
-                }),
-              );
+                });
+              }
+              await emitRows(batchRows);
             }
+          } catch (err) {
+            onWarning(`Master plan vision skipped on ${projectName}: ${err.message}`);
           }
-        } catch (err) {
-          onWarning(`Master plan vision skipped on ${projectName}: ${err.message}`);
         }
       }
     }
 
     // DOMAIN 2: Geo-Location 500m Spatial Hazard & Buffer Scan (`geo`)
-    if (domainsSet.has('geo')) {
+    if (domainsSet.has('geo') && !isCancelled()) {
+      reportProgress('Scanning 500m OpenStreetMap surroundings');
       try {
         const geoRows = await geoAnalyzer({
           project: { id: projectId, name: projectName, tier },
@@ -1508,73 +2544,82 @@ export function createProjectIntelAnalyzer({
           outputDir: reportsDir,
           fetchImpl,
         });
-        for (const r of geoRows) {
-          projectRows.push(normalizeFactRow(r));
-        }
+        await emitRows(geoRows);
       } catch (err) {
         onWarning(`Geo hazard scan failed on ${projectName}: ${err.message}`);
       }
     }
 
     // DOMAIN 3: Floor-Plan Vaastu & Room Usability (`floor_plan`)
-    if (domainsSet.has('floor_plan') && maxPlansPerProject > 0) {
-      const plans = selectFloorPlansForProject({
-        detail,
-        projectId,
-        rootOrigin: root.origin,
-        goodByProject: floorPlanQualityIndex.goodByProject,
-        badImageIds: floorPlanQualityIndex.badImageIds,
-        maxPlans: maxPlansPerProject,
-      });
+    if (domainsSet.has('floor_plan') && !isCancelled()) {
+      if (deep) {
+        await emitRows(extractDeterministicUnitTypeInsights({ projectId, projectName, tier, detail }));
+      }
 
-      for (const plan of plans) {
-        try {
-          const downloaded = await downloadProtectedAsset(
-            {
-              sourceUrl: plan.sourceUrl,
-              mimeType: plan.mimeType,
-              projectId,
-              assetId: plan.imageId,
-              refreshType: 'project',
-            },
-            activeCookie,
-          );
-          const normalizedImg = normalizeImageForAnalysis(downloaded.bytes, downloaded.mimeType, {
-            maxBytes: 4 * 1024 * 1024,
-            maxDimension: 2048,
-          });
+      if (maxPlansPerProject > 0) {
+        const plans = selectFloorPlansForProject({
+          detail,
+          projectId,
+          rootOrigin: root.origin,
+          goodByProject: floorPlanQualityIndex.goodByProject,
+          badImageIds: floorPlanQualityIndex.badImageIds,
+          maxPlans: maxPlansPerProject,
+          deep,
+        });
 
-          const aiRes = await callGeminiJson({
-            systemInstruction: FLOOR_PLAN_SYSTEM_PROMPT,
-            parts: [
-              `Project: ${projectName}\nUnit Plan Label: ${plan.label}\nKnown Unit Metadata: ${JSON.stringify(plan.unitMeta || {})}`,
-              { bytes: normalizedImg.bytes, mimeType: normalizedImg.mimeType },
-            ],
-          });
-          onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+        docsTotal += plans.length;
+        for (const plan of plans) {
+          if (isCancelled()) break;
+          reportProgress(`Inspecting floor plan: ${plan.label}`);
+          try {
+            const downloaded = await downloadProtectedAsset(
+              {
+                sourceUrl: plan.sourceUrl,
+                mimeType: plan.mimeType,
+                projectId,
+                assetId: plan.imageId,
+                refreshType: 'project',
+              },
+              activeCookie,
+            );
+            const normalizedImg = normalizeImageForAnalysis(downloaded.bytes, downloaded.mimeType, {
+              maxBytes: 4 * 1024 * 1024,
+              maxDimension: 2048,
+            });
 
-          const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 4) : [];
-          for (const f of findings) {
-            const factKey = String(f.fact_key || 'room.layout_check').trim();
-            const entityId = plan.unitMeta?.unit_type_id || plan.imageId;
-            const factId = makeFactId(projectId, entityId, factKey);
-            const parsedBbox = parseNormalizedBbox(f.bbox_norm);
-            let savedProof = null;
+            const aiRes = await callGeminiJson({
+              systemInstruction: deep ? DEEP_FLOOR_PLAN_SYSTEM_PROMPT : FLOOR_PLAN_SYSTEM_PROMPT,
+              parts: [
+                `Project: ${projectName}\nUnit Plan Label: ${plan.label}\nKnown Unit Metadata: ${JSON.stringify(plan.unitMeta || {})}`,
+                { bytes: normalizedImg.bytes, mimeType: normalizedImg.mimeType },
+              ],
+            });
+            onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
 
-            if (f.proof_worth_showing && parsedBbox) {
-              const cropped = cropProofFromDocument({
-                bytes: downloaded.bytes,
-                mimeType: downloaded.mimeType,
-                pageNumber: 1,
-                bboxNorm: parsedBbox,
-              });
-              if (cropped) {
-                savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+            const findings = Array.isArray(aiRes.data?.findings)
+              ? aiRes.data.findings.slice(0, deep ? 20 : 4)
+              : [];
+            const batchRows = [];
+            for (const f of findings) {
+              const factKey = normalizeFactKey(f.fact_key || 'room.layout_check');
+              const entityId = plan.unitMeta?.unit_type_id || plan.imageId;
+              const factId = allocateFactId({ projectId, entityId, factKey, sourcePage: 1, usedFactIds, deep });
+              const parsedBbox = parseNormalizedBbox(f.bbox_norm);
+              let savedProof = null;
+
+              if (f.proof_worth_showing && parsedBbox) {
+                const cropped = cropProofFromDocument({
+                  bytes: downloaded.bytes,
+                  mimeType: downloaded.mimeType,
+                  pageNumber: 1,
+                  bboxNorm: parsedBbox,
+                });
+                if (cropped) {
+                  savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                }
               }
-            }
 
-            projectRows.push(
-              normalizeFactRow({
+              batchRows.push({
                 fact_id: factId,
                 project_id: projectId,
                 project_name: projectName,
@@ -1590,6 +2635,7 @@ export function createProjectIntelAnalyzer({
                 severity: f.severity,
                 confidence: f.confidence ?? 0.85,
                 structured_json: {
+                  ...(deep ? { extraction_mode: 'deep' } : {}),
                   compass_present: aiRes.data?.compass_present ?? null,
                   north_points_to: aiRes.data?.north_points_to ?? null,
                   ...(f.structured_data || {}),
@@ -1605,27 +2651,30 @@ export function createProjectIntelAnalyzer({
                 proof_excerpt: f.proof_excerpt || '',
                 proof_caption: savedProof ? f.proof_caption || `${plan.label} — cropped floor plan proof` : '',
                 proof_image_ref: savedProof?.relPath || '',
-              }),
-            );
-          }
+              });
+            }
+            await emitRows(batchRows);
 
-          if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
-        } catch (err) {
-          onWarning(`Floor plan inspection failed (${projectName} / ${plan.label}): ${err.message}`);
+            if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
+          } catch (err) {
+            onWarning(`Floor plan inspection failed (${projectName} / ${plan.label}): ${err.message}`);
+          }
+          docsCompleted++;
         }
       }
     }
 
-    // DOMAIN 4: Deep RERA NOCs, Approvals, Land Title & ATS Clauses (`noc_legal`)
-    if (domainsSet.has('noc_legal')) {
-      const { selected, presentDocTypes } = selectReraDocumentsForDeepInspection({
+    // DOMAIN 4: RERA NOCs, Approvals, Land Title, Drawings, Specs, Financials & ATS (`noc_legal`)
+    if (domainsSet.has('noc_legal') && !isCancelled()) {
+      const { selected, skipped, presentDocTypes } = selectReraDocumentsForDeepInspection({
         reraFiles: reraBundle.files,
         classifiedReraIndex,
         maxDocs: maxDocsPerProject,
+        deep,
       });
 
-      projectRows.push(
-        ...buildMissingCriticalNocRows({
+      await emitRows(
+        buildMissingCriticalNocRows({
           projectId,
           projectName,
           tier,
@@ -1634,7 +2683,14 @@ export function createProjectIntelAnalyzer({
         }),
       );
 
+      if (deep) {
+        await emitRows(buildReraInventoryAndSkippedRows({ projectId, projectName, tier, reraFiles: reraBundle.files, skipped }));
+      }
+
+      docsTotal += selected.length;
       for (const doc of selected) {
+        if (isCancelled()) break;
+        reportProgress(`Inspecting RERA doc: ${doc.cleanLabel} (${doc.documentType})`);
         try {
           const downloaded = await downloadProtectedAsset(
             {
@@ -1647,78 +2703,206 @@ export function createProjectIntelAnalyzer({
             activeCookie,
           );
 
-          const promptParts = [];
-          let totalPages = 1;
-
-          if (downloaded.mimeType === 'application/pdf') {
-            const inspected = extractPdfPagesForInspection(downloaded.bytes, {
-              scanLimit: 24,
-              maxRenderedPages: 3,
-              priorityKeywords: doc.keywords || [],
-            });
-            if (inspected.encrypted || inspected.pageCount === 0) continue;
-            totalPages = inspected.pageCount;
-
-            const textDigest = inspected.pages
-              .filter((pg) => pg.text.length > 0)
-              .slice(0, 12)
-              .map((pg) => `[Page ${pg.pageNumber} Text]: ${pg.text.slice(0, 1600)}`)
-              .join('\n\n');
-
-            promptParts.push(
-              `Project: ${projectName} (Units: ${p.total_units || '?'}, Towers: ${p.total_towers || '?'}, Max Floors: ${p.total_floors_max || '?'}, Committed Possession: ${p.possession_date_committed || p.expected_possession_date || '?'})\nDocument Label: ${doc.cleanLabel}\nClassified Type: ${doc.documentType} (${doc.categoryGroup})\nTotal PDF Pages: ${totalPages}\nDefault Specialist: ${doc.defaultAgentId}\n\nExtracted Document Text:\n${textDigest || '(Scanned image PDF — read from attached page images)'}`,
-            );
-
-            for (const selPage of inspected.selectedPages) {
-              if (selPage.image?.bytes) {
-                promptParts.push(`Attached Visual Image for page_number=${selPage.pageNumber}:`);
-                promptParts.push({ bytes: selPage.image.bytes, mimeType: selPage.image.mimeType });
+          if (deep && downloaded.mimeType === 'application/pdf') {
+            let reader;
+            try {
+              reader = openPdfForDeepInspection(downloaded.bytes, { maxPages: maxPagesPerDoc, maxTextPerPage: 6000 });
+              if (reader.encrypted || reader.pageCount === 0) {
+                onWarning(`RERA doc unreadable (${projectName} / ${doc.cleanLabel}): ${reader.encrypted ? 'password-protected PDF' : '0 pages'}`);
+                docsCompleted++;
+                continue;
               }
-            }
-          } else if (IMAGE_MIME_TYPES.has(downloaded.mimeType)) {
-            const norm = normalizeImageForAnalysis(downloaded.bytes, downloaded.mimeType, {
-              maxBytes: 4 * 1024 * 1024,
-              maxDimension: 2048,
-            });
-            promptParts.push(
-              `Project: ${projectName} (Units: ${p.total_units || '?'}, Max Floors: ${p.total_floors_max || '?'})\nDocument Label: ${doc.cleanLabel}\nClassified Type: ${doc.documentType}\nAttached Visual Image for page_number=1:`,
-            );
-            promptParts.push({ bytes: norm.bytes, mimeType: norm.mimeType });
-          } else {
-            continue;
-          }
-
-          const aiRes = await callGeminiJson({
-            systemInstruction: RERA_DOC_SYSTEM_PROMPT,
-            parts: promptParts,
-          });
-          onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
-
-          const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 2) : [];
-          for (const f of findings) {
-            const factKey = String(f.fact_key || `noc.${doc.documentType.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`).trim();
-            const factId = makeFactId(projectId, doc.documentId, factKey);
-            const sourcePage = Math.max(1, Math.min(totalPages, Math.round(Number(f.source_page) || 1)));
-            const parsedBbox = parseNormalizedBbox(f.bbox_norm);
-            let savedProof = null;
-            let resolvedBbox = parsedBbox;
-
-            if (f.proof_worth_showing && (parsedBbox || (f.proof_excerpt && String(f.proof_excerpt).length >= 10))) {
-              const cropped = cropProofFromDocument({
-                bytes: downloaded.bytes,
-                mimeType: downloaded.mimeType,
-                pageNumber: sourcePage,
-                bboxNorm: parsedBbox,
-                proofExcerpt: f.proof_excerpt || '',
+              const totalPages = reader.pageCount;
+              pagesTotal += reader.inspectedPageCount;
+              const batches = planPdfPageBatches(reader.pages, {
+                isDrawing: doc.isDrawing,
+                drawingBatchSize: 1,
+                scannedBatchSize: 2,
+                textBatchSize: 4,
+                textRichThreshold: 140,
               });
-              if (cropped) {
-                resolvedBbox = cropped.bboxNorm || parsedBbox;
-                savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+              const systemInstruction = buildDeepReraDocSystemPrompt(doc.promptProfile);
+
+              for (const batch of batches) {
+                if (isCancelled()) break;
+                const pageRange = batch.pages.length === 1
+                  ? `p.${batch.pages[0].pageNumber}`
+                  : `p.${batch.pages[0].pageNumber}-${batch.pages[batch.pages.length - 1].pageNumber}`;
+                reportProgress(`Reading ${doc.cleanLabel} (${pageRange}/${totalPages})`);
+
+                try {
+                  const textDigest = batch.pages
+                    .filter((pg) => pg.text.length > 0)
+                    .map((pg) => `[Page ${pg.pageNumber} Text (${pg.rawTextLength} chars)]:\n${pg.text}`)
+                    .join('\n\n');
+
+                  const promptParts = [
+                    `Project: ${projectName} (Units: ${p.total_units || '?'}, Towers: ${p.total_towers || '?'}, Max Floors: ${p.total_floors_max || '?'}, Open Space: ${p.open_space_pct || '?'}%, Committed Possession: ${p.possession_date_committed || p.expected_possession_date || '?'})\nDocument Label: ${doc.cleanLabel}\nClassified Type: ${doc.documentType} (${doc.categoryGroup})\nTotal PDF Pages: ${totalPages}\nInspecting Pages: ${batch.pages.map((pg) => pg.pageNumber).join(', ')} (batch kind: ${batch.kind})\nDefault Specialist: ${doc.defaultAgentId} / ${doc.defaultDomain}\n\nExtracted Document Text:\n${textDigest || '(Scanned/drawing PDF — inspect attached page images closely)'}`,
+                  ];
+
+                  const renderOpts = batch.kind === 'drawing'
+                    ? { scale: 1.6, maxDimension: 2200, maxImageBytes: 3.2 * 1024 * 1024, jpegQuality: 84 }
+                    : batch.kind === 'scanned'
+                      ? { scale: 1.35, maxDimension: 1850, maxImageBytes: 2.6 * 1024 * 1024, jpegQuality: 82 }
+                      : { scale: 1.05, maxDimension: 1500, maxImageBytes: 1.8 * 1024 * 1024, jpegQuality: 78 };
+
+                  for (const pg of batch.pages) {
+                    const img = reader.renderPageImage(pg.pageNumber, renderOpts);
+                    if (img?.bytes) {
+                      promptParts.push(`Attached Visual Image for page_number=${pg.pageNumber}:`);
+                      promptParts.push({ bytes: img.bytes, mimeType: img.mimeType });
+                    }
+                  }
+
+                  const aiRes = await callGeminiJson({ systemInstruction, parts: promptParts });
+                  onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+
+                  const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 16) : [];
+                  const batchRows = [];
+                  for (const f of findings) {
+                    const defaultSlug = `${doc.documentType.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`;
+                    const factKey = normalizeFactKey(f.fact_key || `${doc.defaultDomain}.${defaultSlug}`);
+                    const rawPage = Math.round(Number(f.source_page) || batch.pages[0].pageNumber);
+                    const sourcePage = Math.max(1, Math.min(totalPages, rawPage));
+                    const factId = allocateFactId({ projectId, entityId: doc.documentId, factKey, sourcePage, usedFactIds, deep: true });
+                    const parsedBbox = parseNormalizedBbox(f.bbox_norm);
+                    let savedProof = null;
+                    let resolvedBbox = parsedBbox;
+
+                    if (f.proof_worth_showing && (parsedBbox || (f.proof_excerpt && String(f.proof_excerpt).length >= 10))) {
+                      const cropped = reader.cropProof({
+                        pageNumber: sourcePage,
+                        bboxNorm: parsedBbox,
+                        proofExcerpt: f.proof_excerpt || '',
+                      });
+                      if (cropped) {
+                        resolvedBbox = cropped.bboxNorm || parsedBbox;
+                        savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                      }
+                    }
+
+                    batchRows.push({
+                      fact_id: factId,
+                      project_id: projectId,
+                      project_name: projectName,
+                      tier,
+                      entity_type: 'document',
+                      entity_id: doc.documentId,
+                      entity_label: doc.cleanLabel,
+                      agent_id: f.agent_id || doc.defaultAgentId,
+                      domain: f.domain || doc.defaultDomain,
+                      fact_key: factKey,
+                      question_intents: f.question_intents || `${doc.documentType.toLowerCase()}|${doc.categoryGroup.toLowerCase()}|rera`,
+                      verdict: f.verdict,
+                      severity: f.severity,
+                      confidence: f.confidence ?? 0.86,
+                      structured_json: {
+                        extraction_mode: 'deep',
+                        document_type: doc.documentType,
+                        category_group: doc.categoryGroup,
+                        total_pages: totalPages,
+                        source_batch_pages: batch.pages.map((pg) => pg.pageNumber),
+                        ...(f.structured_data || {}),
+                      },
+                      hud_headline: f.hud_headline,
+                      spoken_answer: f.spoken_answer,
+                      buyer_verify_q: f.buyer_verify_q || '',
+                      proof_worth_showing: Boolean(savedProof),
+                      source_type: doc.isDrawing ? 'rera_drawing' : 'rera_pdf',
+                      source_doc_id: doc.documentId,
+                      source_page: sourcePage,
+                      crop_bbox_norm: savedProof ? resolvedBbox : '',
+                      proof_excerpt: f.proof_excerpt || '',
+                      proof_caption: savedProof ? f.proof_caption || `${doc.cleanLabel} (Page ${sourcePage})` : '',
+                      proof_image_ref: savedProof?.relPath || '',
+                    });
+                  }
+                  await emitRows(batchRows);
+                  if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
+                } catch (batchErr) {
+                  onWarning(`RERA page batch failed (${projectName} / ${doc.cleanLabel} ${pageRange}): ${batchErr.message}`);
+                }
+                pagesCompleted += batch.pages.length;
               }
+            } finally {
+              reader?.close();
+            }
+          } else {
+            const promptParts = [];
+            let totalPages = 1;
+
+            if (downloaded.mimeType === 'application/pdf') {
+              const inspected = extractPdfPagesForInspection(downloaded.bytes, {
+                scanLimit: 24,
+                maxRenderedPages: 3,
+                priorityKeywords: doc.keywords || [],
+              });
+              if (inspected.encrypted || inspected.pageCount === 0) { docsCompleted++; continue; }
+              totalPages = inspected.pageCount;
+
+              const textDigest = inspected.pages
+                .filter((pg) => pg.text.length > 0)
+                .slice(0, 12)
+                .map((pg) => `[Page ${pg.pageNumber} Text]: ${pg.text.slice(0, 1600)}`)
+                .join('\n\n');
+
+              promptParts.push(
+                `Project: ${projectName} (Units: ${p.total_units || '?'}, Towers: ${p.total_towers || '?'}, Max Floors: ${p.total_floors_max || '?'}, Committed Possession: ${p.possession_date_committed || p.expected_possession_date || '?'})\nDocument Label: ${doc.cleanLabel}\nClassified Type: ${doc.documentType} (${doc.categoryGroup})\nTotal PDF Pages: ${totalPages}\nDefault Specialist: ${doc.defaultAgentId}\n\nExtracted Document Text:\n${textDigest || '(Scanned image PDF — read from attached page images)'}`,
+              );
+
+              for (const selPage of inspected.selectedPages) {
+                if (selPage.image?.bytes) {
+                  promptParts.push(`Attached Visual Image for page_number=${selPage.pageNumber}:`);
+                  promptParts.push({ bytes: selPage.image.bytes, mimeType: selPage.image.mimeType });
+                }
+              }
+            } else if (IMAGE_MIME_TYPES.has(downloaded.mimeType)) {
+              const norm = normalizeImageForAnalysis(downloaded.bytes, downloaded.mimeType, {
+                maxBytes: 4 * 1024 * 1024,
+                maxDimension: 2048,
+              });
+              promptParts.push(
+                `Project: ${projectName} (Units: ${p.total_units || '?'}, Max Floors: ${p.total_floors_max || '?'})\nDocument Label: ${doc.cleanLabel}\nClassified Type: ${doc.documentType}\nAttached Visual Image for page_number=1:`,
+              );
+              promptParts.push({ bytes: norm.bytes, mimeType: norm.mimeType });
+            } else {
+              docsCompleted++;
+              continue;
             }
 
-            projectRows.push(
-              normalizeFactRow({
+            const aiRes = await callGeminiJson({
+              systemInstruction: deep ? buildDeepReraDocSystemPrompt(doc.promptProfile) : RERA_DOC_SYSTEM_PROMPT,
+              parts: promptParts,
+            });
+            onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+
+            const findings = Array.isArray(aiRes.data?.findings)
+              ? aiRes.data.findings.slice(0, deep ? 14 : 2)
+              : [];
+            const batchRows = [];
+            for (const f of findings) {
+              const factKey = normalizeFactKey(f.fact_key || `noc.${doc.documentType.toLowerCase().replace(/[^a-z0-9]+/g, '_')}`);
+              const sourcePage = Math.max(1, Math.min(totalPages, Math.round(Number(f.source_page) || 1)));
+              const factId = allocateFactId({ projectId, entityId: doc.documentId, factKey, sourcePage, usedFactIds, deep });
+              const parsedBbox = parseNormalizedBbox(f.bbox_norm);
+              let savedProof = null;
+              let resolvedBbox = parsedBbox;
+
+              if (f.proof_worth_showing && (parsedBbox || (f.proof_excerpt && String(f.proof_excerpt).length >= 10))) {
+                const cropped = cropProofFromDocument({
+                  bytes: downloaded.bytes,
+                  mimeType: downloaded.mimeType,
+                  pageNumber: sourcePage,
+                  bboxNorm: parsedBbox,
+                  proofExcerpt: f.proof_excerpt || '',
+                });
+                if (cropped) {
+                  resolvedBbox = cropped.bboxNorm || parsedBbox;
+                  savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                }
+              }
+
+              batchRows.push({
                 fact_id: factId,
                 project_id: projectId,
                 project_name: projectName,
@@ -1742,7 +2926,7 @@ export function createProjectIntelAnalyzer({
                 spoken_answer: f.spoken_answer,
                 buyer_verify_q: f.buyer_verify_q || '',
                 proof_worth_showing: Boolean(savedProof),
-                source_type: 'rera_pdf',
+                source_type: downloaded.mimeType === 'application/pdf' ? 'rera_pdf' : 'rera_image',
                 source_doc_id: doc.documentId,
                 source_page: sourcePage,
                 crop_bbox_norm: savedProof ? resolvedBbox : '',
@@ -1751,17 +2935,73 @@ export function createProjectIntelAnalyzer({
                   ? f.proof_caption || `${doc.cleanLabel} (Page ${sourcePage})`
                   : '',
                 proof_image_ref: savedProof?.relPath || '',
-              }),
-            );
-          }
+              });
+            }
+            await emitRows(batchRows);
 
-          if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
+            if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
+          }
         } catch (err) {
           onWarning(`RERA doc inspection failed (${projectName} / ${doc.cleanLabel}): ${err.message}`);
         }
+        docsCompleted++;
       }
     }
 
+    // FINAL DEEP PASS: Cross-Document Reconciliation Synthesis (`riya`, `buyer_advisory`)
+    if (deep && !isCancelled() && projectRows.length >= 6) {
+      reportProgress('Synthesizing cross-document consistency checks');
+      try {
+        const digestLines = projectRows.slice(0, 260).map((r) =>
+          `[${r.agent_id}/${r.domain}/${r.verdict}] ${r.fact_key} (${r.entity_label}${r.source_page ? ` p.${r.source_page}` : ''}): ${r.hud_headline} — ${r.spoken_answer.slice(0, 220)}`,
+        );
+        const aiRes = await callGeminiJson({
+          systemInstruction: DEEP_SYNTHESIS_SYSTEM_PROMPT,
+          parts: [
+            `Project: ${projectName}\nTotal extracted facts so far: ${projectRows.length}\n\nExtracted Fact Digest:\n${digestLines.join('\n')}`,
+          ],
+        });
+        onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+
+        const synthFindings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 14) : [];
+        const synthRows = synthFindings.map((f) => {
+          const factKey = normalizeFactKey(f.fact_key || 'synthesis.cross_doc_check');
+          const factId = allocateFactId({ projectId, entityId: 'cross_doc_synthesis', factKey, usedFactIds, deep: true });
+          return {
+            fact_id: factId,
+            project_id: projectId,
+            project_name: projectName,
+            tier,
+            entity_type: 'project',
+            entity_id: 'cross_doc_synthesis',
+            entity_label: 'Cross-Document Reconciliation',
+            agent_id: 'riya',
+            domain: 'buyer_advisory',
+            fact_key: factKey,
+            question_intents: f.question_intents || 'consistency|mismatch|summary|red flags|due diligence',
+            verdict: f.verdict || 'INFO',
+            severity: f.severity,
+            confidence: f.confidence ?? 0.85,
+            structured_json: {
+              extraction_mode: 'deep',
+              facts_reviewed: Math.min(projectRows.length, 260),
+              ...(f.structured_data || {}),
+            },
+            hud_headline: f.hud_headline,
+            spoken_answer: f.spoken_answer,
+            buyer_verify_q: f.buyer_verify_q || '',
+            proof_worth_showing: false,
+            source_type: 'synthesis',
+            source_doc_id: projectId,
+          };
+        });
+        await emitRows(synthRows);
+      } catch (err) {
+        onWarning(`Cross-document synthesis skipped on ${projectName}: ${err.message}`);
+      }
+    }
+
+    reportProgress('Done');
     return projectRows;
   }
 
@@ -1795,12 +3035,18 @@ export function createProjectIntelAnalyzer({
     return {
       id: job.id,
       status: job.status,
+      mode: job.mode,
       tiers: job.tiers,
       domains: job.domains,
       totalProjects: job.totalProjects,
       projectsCompleted: job.projectsCompleted,
       projectsResumed: job.projectsResumed,
       currentProjectName: job.currentProjectName,
+      currentStep: job.currentStep,
+      docsCompleted: job.docsCompleted,
+      docsTotal: job.docsTotal,
+      pagesCompleted: job.pagesCompleted,
+      pagesTotal: job.pagesTotal,
       totalInputTokens: job.totalInputTokens,
       totalOutputTokens: job.totalOutputTokens,
       stats: computeJobStats(job.results),
@@ -1876,25 +3122,57 @@ export function createProjectIntelAnalyzer({
         }
 
         job.currentProjectName = project.projectName || pid;
-        log(`[${job.projectsCompleted + 1}/${job.totalProjects}] Extracting multi-agent intelligence for ${job.currentProjectName}...`);
+        job.currentStep = job.mode === 'deep' ? 'Starting deep extraction' : 'Starting extraction';
+        log(`[${job.projectsCompleted + 1}/${job.totalProjects}] Extracting ${job.mode === 'deep' ? 'DEEP ' : ''}multi-agent intelligence for ${job.currentProjectName}...`);
+
+        let projectSavedCount = 0;
+        let projectProofCount = 0;
+        const persistBatch = async (rows) => {
+          const uniqueBatch = [];
+          for (const r of rows) {
+            if (seenFacts.has(r.fact_id)) continue;
+            seenFacts.add(r.fact_id);
+            uniqueBatch.push(r);
+            job.results.push(r);
+            projectSavedCount++;
+            if (r.proof_image_ref) projectProofCount++;
+          }
+          if (uniqueBatch.length > 0) {
+            const chunk = `${uniqueBatch.map(formatIntelCsvRow).join('\r\n')}\r\n`;
+            await appendFile(job.csvFullPath, chunk, 'utf8');
+            await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results), 'utf8');
+          }
+        };
 
         const failureRows = [];
         const newRows = await extractSingleProjectIntel({
           project,
           domainsSet,
+          mode: job.mode,
           maxPlansPerProject: job.maxPlansPerProject,
           maxDocsPerProject: job.maxDocsPerProject,
+          maxPagesPerDoc: job.maxPagesPerDoc,
+          maxProjectImages: job.maxProjectImages,
           activeCookie,
           floorPlanQualityIndex,
           classifiedReraIndex,
+          isCancelled: () => job.cancelled,
+          onProgress: ({ docsCompleted, docsTotal, pagesCompleted, pagesTotal, currentStep }) => {
+            job.docsCompleted = docsCompleted;
+            job.docsTotal = docsTotal;
+            job.pagesCompleted = pagesCompleted;
+            job.pagesTotal = pagesTotal;
+            job.currentStep = currentStep;
+          },
+          onRowsBatch: job.mode === 'deep' ? persistBatch : null,
           onWarning: (message) => {
             job.warnings.push(message);
             logError(message);
-            const category = message.startsWith('Geo') ? 'geo' : message.startsWith('Floor plan') ? 'floor_plan' : message.startsWith('Master plan') ? 'site' : 'noc_legal';
+            const category = message.startsWith('Geo') ? 'geo' : message.startsWith('Floor plan') ? 'floor_plan' : message.startsWith('Master plan') || message.startsWith('Project image') ? 'site' : message.startsWith('Cross-document') ? 'buyer_advisory' : 'noc_legal';
             failureRows.push(normalizeFactRow({
               project_id: pid, project_name: job.currentProjectName, tier: project.tier,
-              entity_type: 'extraction', entity_id: makeFactId(pid, 'extraction', message.split(':')[0]),
-              agent_id: category === 'geo' ? 'karthik' : category === 'floor_plan' ? 'ananya' : category === 'site' ? 'sharon' : 'sana',
+              entity_type: 'extraction', entity_id: makeFactId(pid, 'extraction', message),
+              agent_id: category === 'geo' ? 'karthik' : category === 'floor_plan' ? 'ananya' : category === 'site' ? 'sharon' : category === 'buyer_advisory' ? 'riya' : 'sana',
               domain: category, fact_key: `extraction.${category}_unavailable`, verdict: 'MISSING',
               hud_headline: `${category.replaceAll('_', ' ')} check incomplete`,
               spoken_answer: message, buyer_verify_q: 'Retry this project in a new report when the source is available.',
@@ -1905,30 +3183,22 @@ export function createProjectIntelAnalyzer({
             job.totalOutputTokens += Number(outputTokens) || 0;
           },
         });
-        newRows.push(...failureRows);
-
-        const uniqueRows = [];
-        for (const r of newRows) {
-          if (seenFacts.has(r.fact_id)) continue;
-          seenFacts.add(r.fact_id);
-          uniqueRows.push(r);
-          job.results.push(r);
-        }
-
-        if (uniqueRows.length > 0) {
-          const chunk = `${uniqueRows.map(formatIntelCsvRow).join('\r\n')}\r\n`;
-          await appendFile(job.csvFullPath, chunk, 'utf8');
+        if (job.mode === 'deep') {
+          await persistBatch(failureRows);
+        } else {
+          await persistBatch([...newRows, ...failureRows]);
         }
         await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results), 'utf8');
 
         job.projectsCompleted++;
         log(
-          `    -> ${uniqueRows.length} insights (${uniqueRows.filter((r) => r.proof_image_ref).length} cropped proofs) saved for ${job.currentProjectName}`,
+          `    -> ${projectSavedCount} insights (${projectProofCount} cropped proofs) saved for ${job.currentProjectName}`,
         );
       }
 
       await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results), 'utf8');
       job.currentProjectName = null;
+      job.currentStep = null;
       job.status = job.cancelled ? 'cancelled' : 'completed';
       job.finishedAt = Date.now();
       log(`Completed ${job.csvFileName}: ${job.results.length} total insights across ${job.projectsCompleted} projects.`);
@@ -1947,12 +3217,15 @@ export function createProjectIntelAnalyzer({
     },
 
     start({
+      mode = 'standard',
       tiers = POLYGON_TIERS,
       domains = INTEL_DOMAINS,
       maxProjects = 5,
       offset = 0,
-      maxPlansPerProject = 3,
-      maxDocsPerProject = 8,
+      maxPlansPerProject = undefined,
+      maxDocsPerProject = undefined,
+      maxPagesPerDoc = null,
+      maxProjectImages = undefined,
       resumeCsv = null,
       projectIds = null,
       projectsFile = null,
@@ -1960,8 +3233,10 @@ export function createProjectIntelAnalyzer({
       prune();
       const id = randomUUID();
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const safeMode = mode === 'deep' ? 'deep' : 'standard';
+      const isDeep = safeMode === 'deep';
 
-      let csvFileName = `agent-intelligence-${stamp}-${id.slice(0, 8)}.csv`;
+      let csvFileName = `agent-intelligence-${isDeep ? 'deep-' : ''}${stamp}-${id.slice(0, 8)}.csv`;
       let resumeFullPath = null;
       let resumedFromCsv = null;
       if (resumeCsv) {
@@ -1986,18 +3261,32 @@ export function createProjectIntelAnalyzer({
         id,
         status: 'running',
         cancelled: false,
+        mode: safeMode,
         tiers: Array.isArray(tiers) && tiers.length > 0 ? tiers : POLYGON_TIERS,
         domains: validDomains.length > 0 ? validDomains : INTEL_DOMAINS,
         maxProjects: maxProjects ? Math.max(1, Number(maxProjects)) : undefined,
         offset: Math.max(0, Number(offset) || 0),
-        maxPlansPerProject: Math.max(0, Math.min(10, Number(maxPlansPerProject ?? 3))),
-        maxDocsPerProject: Math.max(0, Math.min(25, Number(maxDocsPerProject ?? 8))),
+        maxPlansPerProject: isDeep
+          ? Math.max(0, Math.min(50, Number(maxPlansPerProject ?? 50)))
+          : Math.max(0, Math.min(10, Number(maxPlansPerProject ?? 3))),
+        maxDocsPerProject: isDeep
+          ? Math.max(0, Math.min(200, Number(maxDocsPerProject ?? 200)))
+          : Math.max(0, Math.min(25, Number(maxDocsPerProject ?? 8))),
+        maxPagesPerDoc: Number.isSafeInteger(maxPagesPerDoc) && maxPagesPerDoc > 0 ? maxPagesPerDoc : null,
+        maxProjectImages: isDeep
+          ? Math.max(0, Math.min(100, Number(maxProjectImages ?? 60)))
+          : 0,
         projectIds,
         projectsFile,
         totalProjects: 0,
         projectsCompleted: 0,
         projectsResumed: 0,
         currentProjectName: null,
+        currentStep: null,
+        docsCompleted: 0,
+        docsTotal: 0,
+        pagesCompleted: 0,
+        pagesTotal: 0,
         totalInputTokens: 0,
         totalOutputTokens: 0,
         csvFileName,

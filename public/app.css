@@ -58,8 +58,10 @@
 .intel-card-body h3, .intel-card-body p, .intel-card-body small { width:100%; margin:0; overflow-wrap:anywhere; }
 .intel-card-body p { font-size:14px; line-height:1.6; }
 .intel-card-body small { color:#64748b; line-height:1.5; }
-.intel-verdict, .intel-agent { padding:5px 9px; border-radius:6px; font-size:11px; font-weight:700; background:#e2e8f0; color:#334155; }
+.intel-verdict, .intel-agent, .intel-topic { padding:5px 9px; border-radius:6px; font-size:11px; font-weight:700; background:#e2e8f0; color:#334155; }
 .intel-agent { text-transform:capitalize; background:#e0e7ff; color:#3730a3; }
+.intel-topic { background:#f1f5f9; color:#475569; font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-weight:600; }
+.intel-fact-key { font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:11px; color:#64748b; }
 .intel-verdict.risk { background:#fee2e2; color:#991b1b; }
 .intel-verdict.watch { background:#fef3c7; color:#92400e; }
 .intel-verdict.good { background:#dcfce7; color:#166534; }

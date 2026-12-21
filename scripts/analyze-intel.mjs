@@ -10,13 +10,16 @@ import {
 
 function parseArgs(argv) {
   const options = {
+    mode: 'standard',
     resume: null,
     input: null,
     projects: null,
     limit: 5,
     offset: 0,
-    maxPlans: 3,
-    maxDocs: 8,
+    maxPlans: null,
+    maxDocs: null,
+    maxPagesPerDoc: null,
+    maxImages: null,
     tiers: POLYGON_TIERS,
     domains: INTEL_DOMAINS,
     cookie: process.env.GRUHA_SESSION_COOKIE,
@@ -24,7 +27,8 @@ function parseArgs(argv) {
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
-    if (arg === '--resume' && argv[i + 1]) options.resume = path.resolve(process.cwd(), argv[++i]);
+    if (arg === '--deep') options.mode = 'deep';
+    else if (arg === '--resume' && argv[i + 1]) options.resume = path.resolve(process.cwd(), argv[++i]);
     else if (arg === '--input' && argv[i + 1]) options.input = path.resolve(process.cwd(), argv[++i]);
     else if (arg === '--projects' && argv[i + 1]) {
       options.projects = argv[++i]
@@ -36,6 +40,8 @@ function parseArgs(argv) {
     else if (arg === '--offset' && argv[i + 1]) options.offset = Number(argv[++i]);
     else if (arg === '--max-plans' && argv[i + 1]) options.maxPlans = Number(argv[++i]);
     else if (arg === '--max-docs' && argv[i + 1]) options.maxDocs = Number(argv[++i]);
+    else if (arg === '--max-pages-per-doc' && argv[i + 1]) options.maxPagesPerDoc = Number(argv[++i]);
+    else if (arg === '--max-images' && argv[i + 1]) options.maxImages = Number(argv[++i]);
     else if (arg === '--cookie' && argv[i + 1]) options.cookie = argv[++i];
     else if (arg === '--tiers' && argv[i + 1]) {
       options.tiers = argv[++i]
@@ -58,8 +64,22 @@ function parseArgs(argv) {
       options.domains = [...new Set(requested)];
     } else throw new Error(`Unknown flag or missing value: ${arg}`);
   }
-  for (const [key, min, max] of [['limit', 1, Number.MAX_SAFE_INTEGER], ['offset', 0, Number.MAX_SAFE_INTEGER], ['maxPlans', 0, 10], ['maxDocs', 0, 25]]) {
-    if (options[key] !== null && (!Number.isSafeInteger(options[key]) || options[key] < min || options[key] > max)) throw new Error(`Invalid --${key}: expected an integer between ${min} and ${max}`);
+  const isDeep = options.mode === 'deep';
+  if (options.maxPlans === null) options.maxPlans = isDeep ? 50 : 3;
+  if (options.maxDocs === null) options.maxDocs = isDeep ? 200 : 8;
+  if (options.maxImages === null) options.maxImages = isDeep ? 60 : 0;
+
+  for (const [key, min, max] of [
+    ['limit', 1, Number.MAX_SAFE_INTEGER],
+    ['offset', 0, Number.MAX_SAFE_INTEGER],
+    ['maxPlans', 0, isDeep ? 50 : 10],
+    ['maxDocs', 0, isDeep ? 200 : 25],
+    ['maxPagesPerDoc', 1, 500],
+    ['maxImages', 0, 100],
+  ]) {
+    if (options[key] !== null && (!Number.isSafeInteger(options[key]) || options[key] < min || options[key] > max)) {
+      throw new Error(`Invalid --${key}: expected an integer between ${min} and ${max}`);
+    }
   }
   return options;
 }
@@ -82,8 +102,10 @@ async function main() {
   });
 
   console.log('=== Phase 1 Multi-Agent Pre-Extracted Intelligence & Proof Cropper ===');
+  console.log(`Mode:           ${options.mode}${options.mode === 'deep' ? ' (all docs, all pages, all plans, project images & cross-doc synthesis)' : ''}`);
   console.log(`Gemini model:   ${DEFAULT_INTEL_MODEL}`);
   console.log(`Domains:        ${options.domains.join(', ')}`);
+  console.log(`Caps:           plans=${options.maxPlans}, docs=${options.maxDocs}, pages/doc=${options.maxPagesPerDoc ?? 'all'}, images=${options.maxImages}`);
   console.log(`Session cookie: ${options.cookie?.trim() ? 'configured' : 'none (public rate limits apply)'}`);
   if (options.projects) {
     console.log(`Target IDs:     ${options.projects.join(', ')}`);
@@ -95,12 +117,15 @@ async function main() {
   }
 
   const started = analyzer.start({
+    mode: options.mode,
     tiers: options.tiers,
     domains: options.domains,
     maxProjects: options.limit,
     offset: options.offset,
     maxPlansPerProject: options.maxPlans,
     maxDocsPerProject: options.maxDocs,
+    maxPagesPerDoc: options.maxPagesPerDoc,
+    maxProjectImages: options.maxImages,
     resumeCsv: options.resume,
     projectIds: options.projects,
     projectsFile: options.input,
@@ -124,6 +149,7 @@ async function main() {
   console.log(`  GOOD:            ${s.goodCount}`);
   console.log(`  INFO / MISSING:  ${s.infoCount + s.missingCount}`);
   console.log(`Proof PNG crops:   ${s.proofCropsCount}`);
+  if (finalJob.pagesTotal > 0) console.log(`PDF pages read:    ${finalJob.pagesCompleted}/${finalJob.pagesTotal}`);
   console.log(`Input tokens:      ${finalJob.totalInputTokens.toLocaleString()}`);
   console.log(`Output tokens:     ${finalJob.totalOutputTokens.toLocaleString()}`);
   console.log(`By Specialist:     ${JSON.stringify(s.byAgent)}`);
