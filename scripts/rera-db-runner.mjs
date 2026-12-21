@@ -3,7 +3,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { classifyReraDocument, createDecisionClient } from '../src/decisions.js';
-import { extractErrorDetails, parseCsv, withRetries } from '../src/gruha-projects-analyzer.js';
+import { escapeCsvCell, extractErrorDetails, parseCsv, withRetries } from '../src/gruha-projects-analyzer.js';
 import {
   BROKEN_FILE_LABEL,
   formatFileSize,
@@ -29,6 +29,8 @@ function parseArgs(argv) {
     limit: Infinity,
     targetCleanProjects: 0,
     exportClean: '',
+    projectIds: [],
+    includeSlug: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -48,19 +50,52 @@ function parseArgs(argv) {
       if (Number.isFinite(n) && n >= 1) args.targetCleanProjects = Math.floor(n);
     } else if (a === '--export-clean' && argv[i + 1]) {
       args.exportClean = argv[++i];
+    } else if (a === '--project-ids' && argv[i + 1]) {
+      args.projectIds = argv[++i].split(',').map((id) => id.trim()).filter(Boolean);
+    } else if (a === '--include-slug') {
+      args.includeSlug = true;
     }
   }
   return args;
 }
 
+function toProjectSlug(name) {
+  return String(name ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+function isPdfOrImageRow(row) {
+  const ct = String(row?.contentType ?? '').split(';')[0].trim().toLowerCase();
+  if (ct === 'application/pdf' || IMAGE_MIME_TYPES.has(ct)) return true;
+  const label = String(row?.documentLabel ?? '').trim().toLowerCase();
+  return /\.(pdf|png|jpe?g|webp)$/.test(label);
+}
+
 function isCrystalCleanRow(row) {
-  return Boolean(
-    row
-    && row.status === 'ok'
-    && row.categoryGroup
-    && row.documentType
-    && row.classificationMethod !== 'gemini_filename_text',
-  );
+  if (!row || row.status !== 'ok' || !row.categoryGroup || !row.documentType) return false;
+  if (row.classificationMethod === 'gemini_filename_text' && isPdfOrImageRow(row)) return false;
+  return true;
+}
+
+function detectMimeFromBytes(bytes, fallbackMime = '', label = '') {
+  if (bytes && bytes.length >= 4) {
+    if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46) return 'application/pdf';
+    if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg';
+    if (bytes.length >= 12 && bytes.subarray(0, 4).toString('ascii') === 'RIFF' && bytes.subarray(8, 12).toString('ascii') === 'WEBP') {
+      return 'image/webp';
+    }
+  }
+  const cleanFallback = String(fallbackMime ?? '').split(';')[0].trim().toLowerCase();
+  if (cleanFallback && cleanFallback !== 'application/octet-stream') return cleanFallback;
+  const lower = String(label ?? '').toLowerCase();
+  if (lower.endsWith('.pdf')) return 'application/pdf';
+  if (lower.endsWith('.png')) return 'image/png';
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
+  if (lower.endsWith('.webp')) return 'image/webp';
+  return cleanFallback || 'application/octet-stream';
 }
 
 function sha256Hex(value) {
@@ -249,7 +284,10 @@ async function main() {
 
   let selectedProjectIds;
   const remainingCountByProject = new Map();
-  if (args.targetCleanProjects > 0) {
+  if (args.projectIds.length > 0) {
+    selectedProjectIds = args.projectIds.filter((pid) => docsByProject.has(pid));
+    console.log(`[db-runner] Scoped to ${selectedProjectIds.length}/${args.projectIds.length} requested project_ids`);
+  } else if (args.targetCleanProjects > 0) {
     const ranked = [];
     for (const [pid, docMap] of docsByProject) {
       let needAi = 0;
@@ -328,7 +366,39 @@ async function main() {
         rowsOut.push(...projRows);
       }
     }
-    await writeFile(outPath, formatReraAnalysisCsv(rowsOut), 'utf8');
+    if (args.includeSlug) {
+      const headersWithSlug = [RERA_CSV_HEADERS[0], RERA_CSV_HEADERS[1], 'project_slug', ...RERA_CSV_HEADERS.slice(2)];
+      const lines = [headersWithSlug.join(',')];
+      for (const row of rowsOut) {
+        const fileSize = row.fileSize || formatFileSize(row.fileSizeBytes);
+        lines.push(
+          [
+            row.projectId,
+            row.projectName,
+            toProjectSlug(row.projectName),
+            row.tier,
+            row.hasPolygon ?? '',
+            row.documentId,
+            row.documentLabel,
+            row.categoryGroup ?? '',
+            row.documentType ?? '',
+            fileSize,
+            row.contentType,
+            row.source,
+            row.confidence ?? '',
+            row.classificationMethod ?? '',
+            row.inputTokens ?? '',
+            row.status,
+            row.error ?? '',
+          ]
+            .map(escapeCsvCell)
+            .join(','),
+        );
+      }
+      await writeFile(outPath, `${lines.join('\r\n')}\r\n`, 'utf8');
+    } else {
+      await writeFile(outPath, formatReraAnalysisCsv(rowsOut), 'utf8');
+    }
     return { outPath, cleanProjectsCount, totalRows: rowsOut.length };
   };
 
@@ -420,7 +490,7 @@ async function main() {
                     await new Promise((resolve) => setTimeout(resolve, delayMs));
                   }
                 }
-                const mime = fetched.mimeType || item.contentType;
+                const mime = detectMimeFromBytes(fetched.bytes, fetched.mimeType || item.contentType, item.documentLabel);
                 if (resolvedBytes === null || resolvedBytes === undefined || Number.isNaN(resolvedBytes)) {
                   resolvedBytes = fetched.bytes.length;
                   resolvedSize = formatFileSize(resolvedBytes);
@@ -459,13 +529,25 @@ async function main() {
               if (strictCleanMode && sourceKind === 'filename_text') {
                 throw new Error(`PDF/image could not be rendered for ${item.documentLabel}; refusing filename_text in clean mode`);
               }
-              const aiResult = await withRetries(() => classifyReraDocument(client, {
-                projectName: item.projectName,
-                documentLabel: item.documentLabel,
-                contentType: item.contentType,
-                textExcerpt,
-                image,
-              }));
+              let aiResult;
+              for (let aiAttempt = 1; aiAttempt <= 4; aiAttempt++) {
+                try {
+                  aiResult = await withRetries(() => classifyReraDocument(client, {
+                    projectName: item.projectName,
+                    documentLabel: item.documentLabel,
+                    contentType: item.contentType,
+                    textExcerpt,
+                    image,
+                  }));
+                  break;
+                } catch (aiErr) {
+                  const msg = String(aiErr?.message || aiErr || '');
+                  const isTransientUnusable = /unusable|ECONNRESET|ETIMEDOUT|fetch failed/i.test(msg);
+                  if (!isTransientUnusable || aiAttempt === 4) throw aiErr;
+                  const waitMs = 3000 * (2 ** (aiAttempt - 1)) + Math.floor(Math.random() * 1000);
+                  await new Promise((resolve) => setTimeout(resolve, waitMs));
+                }
+              }
               categoryGroup = aiResult.categoryGroup || 'Other Document';
               documentType = aiResult.documentType || aiResult.category || 'Other Document';
               confidence = Number(aiResult.confidence ?? 0);
