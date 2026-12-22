@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import http from 'node:http';
 import { createReadStream } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { GoogleGenAI } from '@google/genai';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
@@ -14,7 +15,8 @@ import { createReraAnalyzer, formatReraAnalysisCsv, listReraReportCsvs, RERA_CLA
 import { createLocalCatalog } from './local-catalog.js';
 import { createSearchManager } from './search.js';
 import { InputError, validateImage } from './validation.js';
-import { createProjectIntelAnalyzer, INTEL_DOMAINS, INTEL_MODES, listIntelReportCsvs } from './project-intel-analyzer.js';
+import { createDeepSeekJsonCaller, createOpenAiJsonCaller, createProjectIntelAnalyzer, DEFAULT_INTEL_MODEL, getAvailableIntelProviders, INTEL_DOMAINS, INTEL_MODES, INTEL_PROVIDERS, INTEL_SOURCES, listIntelReportCsvs, resolveIntelReasoningConfig } from './project-intel-analyzer.js';
+import { getS3ConfigFromEnv } from './s3-client.js';
 
 const MAX_BODY_BYTES = 14 * 1024 * 1024;
 const STATIC_FILES = new Map([
@@ -126,17 +128,71 @@ function resolveDefaultCatalog() {
   return createGruhaCatalog();
 }
 
-export function createServer({ apiKey = process.env.GEMINI_API_KEY, client, catalog = resolveDefaultCatalog(), searchManager, analysisManager, projectsAnalyzer, reraAnalyzer, intelAnalyzer, reportsDir = resolve(process.cwd(), 'reports') } = {}) {
+export function createServer({ apiKey = process.env.GEMINI_API_KEY, intelApiKey = undefined, client, catalog = resolveDefaultCatalog(), searchManager, analysisManager, projectsAnalyzer, reraAnalyzer, intelAnalyzer, reportsDir = resolve(process.cwd(), 'reports') } = {}) {
+  const getIntelConfig = (providerOverride = '', modelOverride = '') => {
+    if (intelApiKey !== undefined) {
+      if (providerOverride && providerOverride !== 'gemini') return null;
+      return intelApiKey
+        ? { provider: 'gemini', apiKey: intelApiKey, baseUrl: '', model: modelOverride || DEFAULT_INTEL_MODEL, reasoningEffort: '' }
+        : null;
+    }
+    if (apiKey === '') return null;
+    return resolveIntelReasoningConfig(process.env, { providerOverride, modelOverride });
+  };
+  const getIntelProviders = () => {
+    if (intelApiKey !== undefined) {
+      return {
+        deepseek: { configured: false, defaultModel: 'deepseek-flash' },
+        openai: { configured: false, defaultModel: 'gpt-6.2-astra' },
+        gemini: { configured: Boolean(intelApiKey), defaultModel: DEFAULT_INTEL_MODEL },
+        gemini_decisions: { configured: false, defaultModel: DEFAULT_INTEL_MODEL },
+      };
+    }
+    if (apiKey === '') {
+      return {
+        deepseek: { configured: false, defaultModel: 'deepseek-flash' },
+        openai: { configured: false, defaultModel: 'gpt-6.2-astra' },
+        gemini: { configured: false, defaultModel: DEFAULT_INTEL_MODEL },
+        gemini_decisions: { configured: false, defaultModel: DEFAULT_INTEL_MODEL },
+      };
+    }
+    return getAvailableIntelProviders(process.env);
+  };
   let manager = searchManager;
   let auditManager = analysisManager;
   let projectAuditManager = projectsAnalyzer;
   let reraAuditManager = reraAnalyzer;
   let intelManager = intelAnalyzer;
+  const intelManagersByModel = new Map();
+  const findIntelManagerForJob = (id) => {
+    if (intelManager?.get(id)) return intelManager;
+    for (const mgr of intelManagersByModel.values()) {
+      if (mgr.get(id)) return mgr;
+    }
+    return null;
+  };
   const decisionClient = () => client ?? createDecisionClient(apiKey);
   return http.createServer(async (request, response) => {
     const url = new URL(request.url, 'http://localhost');
     if (url.pathname.startsWith('/v1/intel/')) {
       try {
+        if (request.method === 'GET' && url.pathname === '/v1/intel/config') {
+          const cfg = getIntelConfig();
+          const providers = getIntelProviders();
+          const anyConfigured = Boolean(cfg || intelAnalyzer || providers.gemini_decisions?.configured);
+          return sendJson(response, 200, {
+            hasIntelApiKey: Boolean(cfg || intelAnalyzer),
+            anyProviderConfigured: anyConfigured,
+            usingDedicatedIntelKey: Boolean(cfg),
+            provider: cfg?.provider || (intelAnalyzer ? 'custom' : null),
+            defaultModel: cfg?.model || DEFAULT_INTEL_MODEL,
+            providers,
+            s3Configured: Boolean(getS3ConfigFromEnv()),
+            dbExportAvailable: existsSync(join(reportsDir, 'rera-db-export.csv')),
+            sources: INTEL_SOURCES,
+            modes: INTEL_MODES,
+          });
+        }
         if (request.method === 'GET' && url.pathname === '/v1/intel/reports') {
           return sendJson(response, 200, { reports: await listIntelReportCsvs(intelManager?.reportsDir ?? reportsDir) });
         }
@@ -166,7 +222,22 @@ export function createServer({ apiKey = process.env.GEMINI_API_KEY, client, cata
           if (body.mode !== undefined && (typeof body.mode !== 'string' || !INTEL_MODES.includes(body.mode))) {
             throw new InputError(`mode must be one of: ${INTEL_MODES.join(', ')}`);
           }
-          const isDeep = body.mode === 'deep';
+          if (body.source !== undefined && (typeof body.source !== 'string' || !INTEL_SOURCES.includes(body.source))) {
+            throw new InputError(`source must be one of: ${INTEL_SOURCES.join(', ')}`);
+          }
+          if (body.dbExportCsv !== undefined && (typeof body.dbExportCsv !== 'string' || body.dbExportCsv.includes('..') || !/^[A-Za-z0-9._-]+\.csv$/.test(body.dbExportCsv))) {
+            throw new InputError('dbExportCsv must be a plain .csv filename in the reports directory');
+          }
+          if (body.resumeIncomplete !== undefined && typeof body.resumeIncomplete !== 'boolean') {
+            throw new InputError('resumeIncomplete must be a boolean');
+          }
+          if (body.provider !== undefined && body.provider !== '' && (typeof body.provider !== 'string' || !INTEL_PROVIDERS.includes(body.provider))) {
+            throw new InputError(`provider must be one of: ${INTEL_PROVIDERS.join(', ')}`);
+          }
+          if (body.intelModel !== undefined && (typeof body.intelModel !== 'string' || !/^[a-zA-Z0-9._-]+$/.test(body.intelModel))) {
+            throw new InputError('intelModel must be a valid model identifier');
+          }
+          const isDeep = body.mode === 'deep' || body.mode === 'plans_only';
           for (const [key, min, max] of [
             ['maxProjects', 1, Number.MAX_SAFE_INTEGER],
             ['offset', 0, Number.MAX_SAFE_INTEGER],
@@ -184,24 +255,77 @@ export function createServer({ apiKey = process.env.GEMINI_API_KEY, client, cata
           }
           if (body.resumeCsv !== undefined && (typeof body.resumeCsv !== 'string' || body.resumeCsv.includes('..') || !/^[A-Za-z0-9._-]+\.csv$/.test(body.resumeCsv))) throw new InputError('resumeCsv must be a plain .csv filename');
           if (body.projectIds !== undefined && (!Array.isArray(body.projectIds) || !body.projectIds.length || body.projectIds.some((id) => typeof id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)))) throw new InputError('projectIds must be a non-empty array of UUID strings');
-          if (!apiKey && !intelAnalyzer) return sendJson(response, 503, { error: 'GEMINI_API_KEY is not configured' });
-          intelManager ??= createProjectIntelAnalyzer({ client: new GoogleGenAI({ apiKey }), reportsDir });
-          const { mode, maxProjects, offset, tiers, domains, maxPlansPerProject, maxDocsPerProject, maxPagesPerDoc, maxProjectImages, resumeCsv, projectIds } = body;
-          return sendJson(response, 202, intelManager.start({ mode, maxProjects, offset, tiers, domains, maxPlansPerProject, maxDocsPerProject, maxPagesPerDoc, maxProjectImages, resumeCsv, projectIds }));
+          const intelCfg = getIntelConfig(body.provider || '', body.intelModel || '');
+          if (!intelCfg && !intelAnalyzer) {
+            const msg = body.provider
+              ? `Selected reasoning provider "${body.provider}" is not configured in .env`
+              : 'Reasoning API key is not configured (set DEEPSEEK_API_KEY, OPENAI_API_KEY, or GEMINI_INTEL_API_KEY; or explicitly select provider "gemini_decisions" to use GEMINI_API_KEY)';
+            return sendJson(response, 503, { error: msg });
+          }
+
+          const requestedModel = intelCfg?.model || body.intelModel || DEFAULT_INTEL_MODEL;
+          const managerCacheKey = `${intelCfg?.provider || 'custom'}:${requestedModel}`;
+          let targetManager = intelAnalyzer;
+          if (!targetManager) {
+            if (!intelManagersByModel.has(managerCacheKey)) {
+              const liveDecisionClient = (apiKey || client) ? decisionClient() : null;
+              const analyzerOpts = intelCfg.provider === 'deepseek'
+                ? {
+                    geminiCaller: createDeepSeekJsonCaller({
+                      apiKey: intelCfg.apiKey,
+                      baseUrl: intelCfg.baseUrl,
+                      model: requestedModel,
+                    }),
+                    decisionClient: liveDecisionClient,
+                    intelModel: requestedModel,
+                    reportsDir,
+                  }
+                : intelCfg.provider === 'openai'
+                  ? {
+                      geminiCaller: createOpenAiJsonCaller({
+                        apiKey: intelCfg.apiKey,
+                        baseUrl: intelCfg.baseUrl,
+                        model: requestedModel,
+                        reasoningEffort: intelCfg.reasoningEffort,
+                      }),
+                      decisionClient: liveDecisionClient,
+                      intelModel: requestedModel,
+                      reportsDir,
+                    }
+                  : {
+                      client: new GoogleGenAI({ apiKey: intelCfg.apiKey }),
+                      decisionClient: liveDecisionClient,
+                      intelModel: requestedModel,
+                      reportsDir,
+                    };
+              intelManagersByModel.set(managerCacheKey, createProjectIntelAnalyzer(analyzerOpts));
+            }
+            targetManager = intelManagersByModel.get(managerCacheKey);
+            intelManager ??= targetManager;
+          }
+
+          const { mode, source, dbExportCsv, resumeIncomplete, maxProjects, offset, tiers, domains, maxPlansPerProject, maxDocsPerProject, maxPagesPerDoc, maxProjectImages, resumeCsv, projectIds } = body;
+          const dbExportPath = source === 'db_s3' || dbExportCsv ? join(reportsDir, dbExportCsv || 'rera-db-export.csv') : null;
+          return sendJson(
+            response,
+            202,
+            targetManager.start({ mode, source, dbExportPath, resumeIncomplete, maxProjects, offset, tiers, domains, maxPlansPerProject, maxDocsPerProject, maxPagesPerDoc, maxProjectImages, resumeCsv, projectIds }),
+          );
         }
         const match = url.pathname.match(/^\/v1\/intel\/analyze\/([0-9a-f-]+)$/i);
         if (match && ['GET', 'DELETE'].includes(request.method)) {
           const id = match[1];
+          const jobMgr = findIntelManagerForJob(id);
           if (request.method === 'DELETE') {
-            const job = intelManager?.cancel(id);
+            const job = jobMgr?.cancel(id);
             return sendJson(response, job ? 200 : 404, job ?? { error: 'Intelligence job not found' });
           }
           const { since, pagination } = parseJobQuery(url);
           const format = url.searchParams.get('format');
-          const job = intelManager?.get(id, pagination || format ? undefined : since);
+          const job = jobMgr?.get(id, pagination || format ? undefined : since);
           if (!job) return sendJson(response, 404, { error: 'Intelligence job not found' });
           if (['csv', 'summary_csv', 'json'].includes(format)) {
-            const report = await intelManager.getCsv(id, { summary: format === 'summary_csv' });
+            const report = await jobMgr.getCsv(id, { summary: format === 'summary_csv' });
             const isJson = format === 'json';
             const fileName = isJson ? report.fileName.replace(/\.csv$/i, '.json') : report.fileName;
             response.writeHead(200, { 'content-type': isJson ? 'application/json; charset=utf-8' : 'text/csv; charset=utf-8', 'content-disposition': `attachment; filename="${fileName}"` });

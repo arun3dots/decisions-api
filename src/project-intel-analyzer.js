@@ -19,11 +19,16 @@ import {
   withRetries,
 } from './gruha-projects-analyzer.js';
 import {
+  analyzeProjectImage,
+  classifyReraDocument,
+  MODEL as DECISIONS_MODEL,
+} from './decisions.js';
+import {
   BROKEN_FILE_LABEL,
-  classifyReraByFilename,
   fetchGruhaProjectReraFiles,
 } from './gruha-rera-analyzer.js';
 import { normalizeImageForAnalysis } from './image-resize.js';
+import { renderPdfFirstPageFromBuffer } from './pdf-pages.js';
 import {
   cropProofFromDocument,
   extractPdfPagesForInspection,
@@ -33,15 +38,34 @@ import {
   planPdfPageBatches,
   saveProofCrop,
 } from './proof-cropper.js';
+import {
+  fetchS3Object,
+  getS3ConfigFromEnv,
+  loadDbExportDocumentsByProject,
+} from './s3-client.js';
 
 const JOB_TTL_MS = 45 * 60 * 1000;
 const MAX_DOWNLOAD_BYTES = 40 * 1024 * 1024;
+const MAX_S3_DOWNLOAD_BYTES = 80 * 1024 * 1024;
 const IMAGE_MIME_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp']);
 
-export const DEFAULT_INTEL_MODEL = process.env.GEMINI_INTEL_MODEL || 'gemini-3.5-flash';
-export const FALLBACK_INTEL_MODEL = 'gemini-3.5-flash-lite';
+export const DEFAULT_INTEL_MODEL = process.env.GEMINI_INTEL_MODEL || 'gemini-4-carbon';
+export const FALLBACK_INTEL_MODEL = 'gemini-4-hydrogen';
+export const DEFAULT_OPENAI_INTEL_MODEL = process.env.OPENAI_INTEL_MODEL || 'gpt-6.2-astra';
+export const DEFAULT_OPENAI_BASE_URL = 'https://api.openai.com/v1';
+export const DEFAULT_DEEPSEEK_INTEL_MODEL = process.env.DEEPSEEK_INTEL_MODEL || 'deepseek-flash';
+export const DEFAULT_DEEPSEEK_BASE_URL = 'https://api.deepseek.com';
 
-export const INTEL_MODES = ['standard', 'deep'];
+export const INTEL_PROVIDERS = ['deepseek', 'openai', 'gemini', 'gemini_decisions'];
+export const INTEL_MODES = ['standard', 'deep', 'plans_only'];
+export const INTEL_SOURCES = ['api', 'db_s3'];
+
+export function isFatalBillingOrAuthError(err) {
+  if (!err) return false;
+  if (extractErrorDetails(err).isFatalBillingOrAuth) return true;
+  const msg = String(err?.message || err || '');
+  return /prepayment credits are depleted|"code"\s*:\s*(?:401|402)\b|"status"\s*:\s*"UNAUTHENTICATED"|API key not valid|API_KEY_INVALID|invalid_api_key|insufficient_quota|insufficient balance|authentication fails|Incorrect API key provided|exceeded your current quota/i.test(msg);
+}
 export const INTEL_DOMAINS = ['site', 'geo', 'floor_plan', 'noc_legal'];
 export const VALID_AGENTS = new Set(['karthik', 'ananya', 'sana', 'sharon', 'simran', 'riya']);
 export const VALID_VERDICTS = new Set(['GOOD', 'WATCH', 'RISK', 'INFO', 'MISSING']);
@@ -73,6 +97,14 @@ export const INTEL_CSV_HEADERS = [
   'proof_excerpt',
   'proof_caption',
   'proof_image_ref',
+  'token_model',
+  'token_role',
+  'row_input_tokens',
+  'row_output_tokens',
+  'row_thinking_tokens',
+  'row_total_tokens',
+  'call_batch_rows',
+  'call_total_tokens',
 ];
 
 export const INTEL_SUMMARY_CSV_HEADERS = [
@@ -91,6 +123,13 @@ export const INTEL_SUMMARY_CSV_HEADERS = [
   'noc_legal_flags',
   'site_finance_flags',
   'top_headlines',
+  'reasoning_input_tokens',
+  'reasoning_output_tokens',
+  'reasoning_thinking_tokens',
+  'reasoning_total_tokens',
+  'decisions_total_tokens',
+  'combined_total_tokens',
+  'reasoning_models',
 ];
 
 const RERA_DOC_PRIORITY = new Map([
@@ -181,6 +220,12 @@ const SKIP_RERA_DOC_TYPES = new Set([
 const DEEP_SKIP_RERA_DOC_TYPES = new Set([
   'Not Applicable / Not Available',
   BROKEN_FILE_LABEL,
+]);
+
+const PLAN_ONLY_DOC_TYPES = new Set([
+  'Master Plan',
+  'Floor Plan',
+  'Individual Floor Plan',
 ]);
 
 const DRAWING_DOC_TYPES = new Set([
@@ -294,7 +339,58 @@ export function normalizeFactRow(raw = {}) {
       .replace(/\s+/g, ' ')
       .trim(),
     proof_image_ref: proofImageRef,
+    token_model: String(raw.token_model ?? raw.tokenModel ?? '').trim(),
+    token_role: (() => {
+      const r = String(raw.token_role ?? raw.tokenRole ?? 'none').trim().toLowerCase();
+      return r === 'reasoning' || r === 'decisions' ? r : 'none';
+    })(),
+    row_input_tokens: Math.max(0, Math.round(Number(raw.row_input_tokens ?? raw.rowInputTokens) || 0)),
+    row_output_tokens: Math.max(0, Math.round(Number(raw.row_output_tokens ?? raw.rowOutputTokens) || 0)),
+    row_thinking_tokens: Math.max(0, Math.round(Number(raw.row_thinking_tokens ?? raw.rowThinkingTokens) || 0)),
+    row_total_tokens: Math.max(0, Math.round(Number(raw.row_total_tokens ?? raw.rowTotalTokens) || 0)),
+    call_batch_rows: Math.max(0, Math.round(Number(raw.call_batch_rows ?? raw.callBatchRows) || 0)),
+    call_total_tokens: Math.max(0, Math.round(Number(raw.call_total_tokens ?? raw.callTotalTokens) || 0)),
   };
+}
+
+function splitIntExact(total, count) {
+  const clean = Math.max(0, Math.round(Number(total) || 0));
+  if (count <= 0) return [];
+  const base = Math.floor(clean / count);
+  const rem = clean % count;
+  return Array.from({ length: count }, (_, i) => base + (i < rem ? 1 : 0));
+}
+
+function allocateTokenMetaToRows(rows, tokenMeta, fallbackModel = '') {
+  if (!tokenMeta || !Array.isArray(rows) || rows.length === 0) return rows;
+  const count = rows.length;
+  const role = tokenMeta.role === 'decisions' ? 'decisions' : 'reasoning';
+  const modelName = String(tokenMeta.model || (role === 'reasoning' ? fallbackModel : 'gemini-decision-1') || 'unknown').trim();
+  const callInput = Math.max(0, Math.round(Number(tokenMeta.inputTokens) || 0));
+  const callOutput = Math.max(0, Math.round(Number(tokenMeta.outputTokens) || 0));
+  const callThinking = Math.max(0, Math.round(Number(tokenMeta.reasoningTokens) || 0));
+  const explicitTotal = Number(tokenMeta.totalTokens);
+  const hasSeparateThinking = role === 'reasoning' && /^gemini/i.test(modelName);
+  const callTotal = Number.isFinite(explicitTotal) && explicitTotal > 0
+    ? Math.round(explicitTotal)
+    : callInput + callOutput + (hasSeparateThinking ? callThinking : 0);
+
+  const inShares = splitIntExact(callInput, count);
+  const outShares = splitIntExact(callOutput, count);
+  const thkShares = splitIntExact(callThinking, count);
+  const totShares = splitIntExact(callTotal, count);
+
+  return rows.map((row, idx) => ({
+    ...row,
+    token_model: modelName,
+    token_role: role,
+    row_input_tokens: inShares[idx],
+    row_output_tokens: outShares[idx],
+    row_thinking_tokens: thkShares[idx],
+    row_total_tokens: totShares[idx],
+    call_batch_rows: count,
+    call_total_tokens: callTotal,
+  }));
 }
 
 export function formatIntelCsvRow(row) {
@@ -310,7 +406,7 @@ export function formatIntelCsv(rows) {
   return `${lines.join('\r\n')}\r\n`;
 }
 
-export function buildProjectIntelSummaries(rows = []) {
+export function buildProjectIntelSummaries(rows = [], { decisionsByProject = null } = {}) {
   const byProject = new Map();
   for (const rawRow of rows) {
     const row = normalizeFactRow(rawRow);
@@ -333,6 +429,13 @@ export function buildProjectIntelSummaries(rows = []) {
         nocLegalFlags: [],
         siteFinanceFlags: [],
         rankedHeadlines: [],
+        reasoning_input_tokens: 0,
+        reasoning_output_tokens: 0,
+        reasoning_thinking_tokens: 0,
+        reasoning_total_tokens: 0,
+        decisions_total_tokens: 0,
+        combined_total_tokens: 0,
+        reasoningModels: new Set(),
       };
       byProject.set(row.project_id, entry);
     }
@@ -345,6 +448,16 @@ export function buildProjectIntelSummaries(rows = []) {
     else entry.info_count++;
 
     if (row.proof_image_ref) entry.proof_crops_count++;
+    if (row.token_role === 'reasoning') {
+      entry.reasoning_input_tokens += row.row_input_tokens;
+      entry.reasoning_output_tokens += row.row_output_tokens;
+      entry.reasoning_thinking_tokens += row.row_thinking_tokens;
+      entry.reasoning_total_tokens += row.row_total_tokens;
+      if (row.token_model) entry.reasoningModels.add(row.token_model);
+    } else if (row.token_role === 'decisions') {
+      entry.decisions_total_tokens += row.row_total_tokens;
+    }
+    entry.combined_total_tokens += row.row_total_tokens;
 
     const tag = `[${row.verdict}] ${row.hud_headline}`;
     if (['geo_hazard', 'geo', 'connectivity_zoning'].includes(row.domain)) entry.geoFlags.push(tag);
@@ -381,13 +494,27 @@ export function buildProjectIntelSummaries(rows = []) {
         .slice(0, 5)
         .map((h) => h.text)
         .join(' || '),
+      reasoning_input_tokens: entry.reasoning_input_tokens,
+      reasoning_output_tokens: entry.reasoning_output_tokens,
+      reasoning_thinking_tokens: entry.reasoning_thinking_tokens,
+      reasoning_total_tokens: entry.reasoning_total_tokens,
+      decisions_total_tokens: (() => {
+        const live = decisionsByProject?.get?.(entry.project_id)?.totalTokens;
+        return Number.isFinite(live) ? Math.max(entry.decisions_total_tokens, live) : entry.decisions_total_tokens;
+      })(),
+      combined_total_tokens: (() => {
+        const live = decisionsByProject?.get?.(entry.project_id)?.totalTokens;
+        const decTok = Number.isFinite(live) ? Math.max(entry.decisions_total_tokens, live) : entry.decisions_total_tokens;
+        return entry.reasoning_total_tokens + decTok;
+      })(),
+      reasoning_models: [...entry.reasoningModels].join('|'),
     });
   }
   return summaries;
 }
 
-export function formatIntelSummaryCsv(rows = []) {
-  const summaries = buildProjectIntelSummaries(rows);
+export function formatIntelSummaryCsv(rows = [], options = undefined) {
+  const summaries = buildProjectIntelSummaries(rows, options);
   const lines = [INTEL_SUMMARY_CSV_HEADERS.join(',')];
   for (const s of summaries) {
     lines.push(INTEL_SUMMARY_CSV_HEADERS.map((col) => escapeCsvCell(s[col] ?? '')).join(','));
@@ -440,34 +567,22 @@ export async function listIntelReportCsvs(reportsDir = path.resolve(process.cwd(
  * Loads previously extracted rows and completed project IDs from an `agent-intelligence-*.csv` report.
  */
 export async function loadCompletedIntelFromCsv(csvPath) {
-  if (!csvPath || !existsSync(csvPath)) {
-    return {
-      exists: false,
-      completedProjectIds: new Set(),
-      completedFactIds: new Set(),
-      existingRows: [],
-      endsWithNewline: true,
-    };
-  }
+  const empty = {
+    exists: false,
+    completedProjectIds: new Set(),
+    completedFactIds: new Set(),
+    completedDocIdsByProject: new Map(),
+    failedDocLabelsByProject: new Map(),
+    completedSectionsByProject: new Map(),
+    existingRows: [],
+    endsWithNewline: true,
+  };
+  if (!csvPath || !existsSync(csvPath)) return empty;
   const raw = await readFile(csvPath, 'utf8');
-  if (!raw.trim()) {
-    return {
-      exists: false,
-      completedProjectIds: new Set(),
-      completedFactIds: new Set(),
-      existingRows: [],
-      endsWithNewline: true,
-    };
-  }
+  if (!raw.trim()) return empty;
   const parsed = parseCsv(raw);
   if (parsed.length <= 1) {
-    return {
-      exists: true,
-      completedProjectIds: new Set(),
-      completedFactIds: new Set(),
-      existingRows: [],
-      endsWithNewline: raw.endsWith('\n') || raw.endsWith('\r'),
-    };
+    return { ...empty, exists: true, endsWithNewline: raw.endsWith('\n') || raw.endsWith('\r') };
   }
 
   const headers = parsed[0].map((h) => h.trim());
@@ -479,6 +594,9 @@ export async function loadCompletedIntelFromCsv(csvPath) {
 
   const completedProjectIds = new Set();
   const completedFactIds = new Set();
+  const completedDocIdsByProject = new Map();
+  const failedDocLabelsByProject = new Map();
+  const completedSectionsByProject = new Map();
   const existingRows = [];
 
   for (let i = 1; i < parsed.length; i++) {
@@ -494,12 +612,36 @@ export async function loadCompletedIntelFromCsv(csvPath) {
     completedFactIds.add(row.fact_id);
     completedProjectIds.add(projectId);
     existingRows.push(row);
+
+    if (!completedDocIdsByProject.has(projectId)) completedDocIdsByProject.set(projectId, new Set());
+    if (!failedDocLabelsByProject.has(projectId)) failedDocLabelsByProject.set(projectId, new Set());
+    if (!completedSectionsByProject.has(projectId)) completedSectionsByProject.set(projectId, new Set());
+
+    if (row.entity_type === 'extraction' && row.verdict === 'MISSING') {
+      const m = row.spoken_answer.match(/\([^/]+\/\s*([^)]+?)(?:\s+p\.[0-9-]+)?\)\s*:/);
+      if (m?.[1]) failedDocLabelsByProject.get(projectId).add(m[1].trim());
+      if (/Cross-document synthesis/i.test(row.spoken_answer)) {
+        failedDocLabelsByProject.get(projectId).add('__synthesis__');
+      }
+    } else {
+      if (row.entity_type === 'document' && row.source_doc_id && row.source_type !== 'api_record') {
+        completedDocIdsByProject.get(projectId).add(row.source_doc_id);
+      }
+      if (row.source_type === 'api_record' && row.entity_id === 'project_metrics') completedSectionsByProject.get(projectId).add('site_meta');
+      if (['master_plan', 'master_plan_3d_render', 'satellite_image', 'tower_elevation', 'exterior_render', 'amenity'].includes(row.source_type)) completedSectionsByProject.get(projectId).add('site_images');
+      if (row.domain === 'geo_hazard' && row.source_type !== 'api_record') completedSectionsByProject.get(projectId).add('geo');
+      if (row.source_type === 'floor_plan') completedSectionsByProject.get(projectId).add('floor_plan');
+      if (row.source_type === 'synthesis') completedSectionsByProject.get(projectId).add('synthesis');
+    }
   }
 
   return {
     exists: true,
     completedProjectIds,
     completedFactIds,
+    completedDocIdsByProject,
+    failedDocLabelsByProject,
+    completedSectionsByProject,
     existingRows,
     endsWithNewline: raw.endsWith('\n') || raw.endsWith('\r'),
   };
@@ -512,7 +654,7 @@ export async function loadCompletedIntelFromCsv(csvPath) {
 export async function loadFloorPlanQualityIndex(reportsDir = path.resolve(process.cwd(), 'reports')) {
   const goodByProject = new Map();
   const badImageIds = new Set();
-  if (!existsSync(reportsDir)) return { goodByProject, badImageIds };
+  if (!existsSync(reportsDir)) return { goodByProject, badImageIds, sourceFileName: null };
 
   const entries = await readdir(reportsDir, { withFileTypes: true });
   const candidates = [];
@@ -521,16 +663,18 @@ export async function loadFloorPlanQualityIndex(reportsDir = path.resolve(proces
     if (e.name.startsWith('polygon-floor-plans-') || e.name.startsWith('projects-analysis-')) {
       const full = path.join(reportsDir, e.name);
       const st = await stat(full);
-      candidates.push({ full, mtimeMs: st.mtimeMs });
+      candidates.push({ full, fileName: e.name, mtimeMs: st.mtimeMs });
     }
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  if (candidates.length === 0) return { goodByProject, badImageIds };
+  if (candidates.length === 0) return { goodByProject, badImageIds, sourceFileName: null };
 
+  let sourceFileName = null;
   try {
     const raw = await readFile(candidates[0].full, 'utf8');
     const parsed = parseCsv(raw);
-    if (parsed.length <= 1) return { goodByProject, badImageIds };
+    if (parsed.length <= 1) return { goodByProject, badImageIds, sourceFileName: null };
+    sourceFileName = candidates[0].fileName;
     const headers = parsed[0].map((h) => h.trim());
     const pIdx = headers.indexOf('project_id');
     const imgIdx = headers.indexOf('image_id');
@@ -553,15 +697,16 @@ export async function loadFloorPlanQualityIndex(reportsDir = path.resolve(proces
   } catch {
     // Optional hint index — safe to ignore read errors.
   }
-  return { goodByProject, badImageIds };
+  return { goodByProject, badImageIds, sourceFileName };
 }
 
 /**
- * Loads pre-classified RERA file types from the newest `rera-files-*.csv` in `reportsDir` (if present).
+ * Loads Decisions-verified RERA file types from the newest `rera-files-*.csv` in `reportsDir` (if present).
+ * Filename-rule rows are ignored so all classifications come strictly from Gemini Decisions API.
  */
-export async function loadClassifiedReraIndex(reportsDir = path.resolve(process.cwd(), 'reports')) {
+async function loadClassifiedReraCache(reportsDir = path.resolve(process.cwd(), 'reports')) {
   const byDocId = new Map();
-  if (!existsSync(reportsDir)) return byDocId;
+  if (!existsSync(reportsDir)) return { byDocId, sourceFileName: null };
 
   const entries = await readdir(reportsDir, { withFileTypes: true });
   const candidates = [];
@@ -569,34 +714,45 @@ export async function loadClassifiedReraIndex(reportsDir = path.resolve(process.
     if (e.isFile() && e.name.startsWith('rera-files-') && e.name.endsWith('.csv')) {
       const full = path.join(reportsDir, e.name);
       const st = await stat(full);
-      candidates.push({ full, mtimeMs: st.mtimeMs });
+      candidates.push({ full, fileName: e.name, mtimeMs: st.mtimeMs });
     }
   }
   candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-  if (candidates.length === 0) return byDocId;
+  if (candidates.length === 0) return { byDocId, sourceFileName: null };
 
+  let sourceFileName = null;
   try {
     const raw = await readFile(candidates[0].full, 'utf8');
     const parsed = parseCsv(raw);
-    if (parsed.length <= 1) return byDocId;
+    if (parsed.length <= 1) return { byDocId, sourceFileName: null };
+    sourceFileName = candidates[0].fileName;
     const headers = parsed[0].map((h) => h.trim());
     const docIdx = headers.indexOf('document_id');
     const grpIdx = headers.indexOf('category_group');
     const typeIdx = headers.indexOf('document_type');
     const statusIdx = headers.indexOf('status');
+    const methodIdx = headers.indexOf('classification_method');
     for (let i = 1; i < parsed.length; i++) {
       const row = parsed[i];
       if (statusIdx >= 0 && row[statusIdx] !== 'ok') continue;
       const docId = row[docIdx]?.trim();
       const documentType = row[typeIdx]?.trim();
       const categoryGroup = row[grpIdx]?.trim();
+      const method = methodIdx >= 0 ? row[methodIdx]?.trim() || '' : '';
+      // Trust only Gemini Decisions classifications (plus confirmed broken/empty files).
+      if (method && !method.startsWith('gemini_') && documentType !== BROKEN_FILE_LABEL) continue;
       if (docId && documentType) {
-        byDocId.set(docId, { categoryGroup, documentType });
+        byDocId.set(docId, { categoryGroup, documentType, classificationMethod: method || 'cached_decisions' });
       }
     }
   } catch {
     // Optional hint index.
   }
+  return { byDocId, sourceFileName };
+}
+
+export async function loadClassifiedReraIndex(reportsDir = path.resolve(process.cwd(), 'reports')) {
+  const { byDocId } = await loadClassifiedReraCache(reportsDir);
   return byDocId;
 }
 
@@ -671,11 +827,18 @@ export function createGeminiJsonCaller({
       if (!parsed) {
         throw new Error(`Gemini returned non-JSON output for ${targetModel}`);
       }
+      const inputTokens = Number(response.usageMetadata?.promptTokenCount) || 0;
+      const outputTokens = Number(response.usageMetadata?.candidatesTokenCount) || 0;
+      const reasoningTokens = Number(response.usageMetadata?.thoughtsTokenCount) || 0;
+      const totalTokens = Number(response.usageMetadata?.totalTokenCount) || (inputTokens + outputTokens + reasoningTokens);
       return {
         data: parsed,
-        inputTokens: response.usageMetadata?.promptTokenCount ?? 0,
-        outputTokens: response.usageMetadata?.candidatesTokenCount ?? 0,
+        inputTokens,
+        outputTokens,
+        reasoningTokens,
+        totalTokens,
         model: targetModel,
+        role: 'reasoning',
       };
     };
 
@@ -684,6 +847,10 @@ export function createGeminiJsonCaller({
         return await executeWithModel(activeModel);
       } catch (err) {
         const { status } = extractErrorDetails(err);
+        if (isFatalBillingOrAuthError(err)) {
+          if (!err.status) err.status = /401|UNAUTHENTICATED|API_KEY_INVALID|API key not valid/i.test(String(err.message || '')) ? 401 : 402;
+          throw err;
+        }
         if (status === 404 && activeModel !== fallbackModel) {
           activeModel = fallbackModel;
           return executeWithModel(activeModel);
@@ -691,6 +858,283 @@ export function createGeminiJsonCaller({
         throw err;
       }
     });
+  };
+}
+
+/**
+ * OpenAI-compatible multimodal structured JSON caller (OpenAI `gpt-6.2-astra`, DeepSeek `deepseek-flash`, etc.).
+ */
+export function createOpenAiJsonCaller({
+  apiKey,
+  baseUrl = DEFAULT_OPENAI_BASE_URL,
+  model = DEFAULT_OPENAI_INTEL_MODEL,
+  reasoningEffort = '',
+  providerLabel = 'OpenAI',
+  includeImageDetail = true,
+  fetchImpl = fetch,
+  timeoutMs = 120000,
+} = {}) {
+  const endpoint = `${String(baseUrl || DEFAULT_OPENAI_BASE_URL).replace(/\/+$/, '')}/chat/completions`;
+  let sendTemperature = true;
+  let sendReasoningEffort = Boolean(reasoningEffort);
+  let sendImageDetail = Boolean(includeImageDetail);
+
+  const buildMessages = (systemInstruction, parts) => {
+    const userContent = parts.map((p) => {
+      if (typeof p === 'string') return { type: 'text', text: p };
+      if (p.text !== undefined) return { type: 'text', text: String(p.text) };
+      if (p.bytes && p.mimeType) {
+        const b64 = Buffer.from(p.bytes).toString('base64');
+        const imageUrl = { url: `data:${p.mimeType};base64,${b64}` };
+        if (sendImageDetail) imageUrl.detail = 'high';
+        return { type: 'image_url', image_url: imageUrl };
+      }
+      return p;
+    });
+    const messages = [];
+    if (systemInstruction) {
+      messages.push({ role: 'system', content: String(systemInstruction) });
+    }
+    messages.push({ role: 'user', content: userContent });
+    return messages;
+  };
+
+  return async function callOpenAiJson({ systemInstruction, parts }) {
+    if (!apiKey) {
+      throw new Error(`${providerLabel} API key is not configured`);
+    }
+
+    const execute = async () => {
+      const body = {
+        model,
+        messages: buildMessages(systemInstruction, parts),
+        response_format: { type: 'json_object' },
+      };
+      if (sendTemperature) body.temperature = 0.15;
+      if (sendReasoningEffort && reasoningEffort) body.reasoning_effort = reasoningEffort;
+
+      let res;
+      try {
+        res = await fetchImpl(endpoint, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${apiKey}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+      } catch (err) {
+        throw makeHttpError(`${providerLabel} request transport failed: ${err?.message || err}`, 503);
+      }
+
+      const rawText = await res.text();
+      if (!res.ok) {
+        // Retry once without optional params if the selected model/provider rejects them.
+        if (res.status === 400 && /temperature/i.test(rawText) && sendTemperature) {
+          sendTemperature = false;
+          return execute();
+        }
+        if (res.status === 400 && /reasoning_effort/i.test(rawText) && sendReasoningEffort) {
+          sendReasoningEffort = false;
+          return execute();
+        }
+        if (res.status === 400 && /detail/i.test(rawText) && sendImageDetail) {
+          sendImageDetail = false;
+          return execute();
+        }
+        const retryAfterMs = res.status === 429 ? parseRetryAfterMs(res.headers?.get?.('retry-after')) : 0;
+        const err = makeHttpError(`${providerLabel} API returned HTTP ${res.status}: ${rawText.slice(0, 400)}`, res.status, retryAfterMs);
+        if (isFatalBillingOrAuthError(err) && res.status === 429) {
+          err.status = 402;
+        }
+        throw err;
+      }
+
+      let payload;
+      try {
+        payload = JSON.parse(rawText);
+      } catch {
+        throw new Error(`${providerLabel} API returned non-JSON envelope for ${model}`);
+      }
+      const messageContent = payload?.choices?.[0]?.message?.content;
+      const text = Array.isArray(messageContent)
+        ? messageContent.map((c) => c?.text ?? '').join('')
+        : String(messageContent ?? '');
+      const parsed = parseLooseJson(text);
+      if (!parsed) {
+        throw new Error(`${providerLabel} model ${model} returned non-JSON output`);
+      }
+
+      const inputTokens = Number(payload?.usage?.prompt_tokens) || 0;
+      const outputTokens = Number(payload?.usage?.completion_tokens) || 0;
+      const reasoningTokens = Number(payload?.usage?.completion_tokens_details?.reasoning_tokens) || 0;
+      const totalTokens = Number(payload?.usage?.total_tokens) || (inputTokens + outputTokens);
+      return {
+        data: parsed,
+        inputTokens,
+        outputTokens,
+        reasoningTokens,
+        totalTokens,
+        model: payload?.model || model,
+        role: 'reasoning',
+      };
+    };
+
+    return withRetries(async () => {
+      try {
+        return await execute();
+      } catch (err) {
+        if (isFatalBillingOrAuthError(err)) {
+          if (!err.status || err.status === 429) {
+            err.status = /401|invalid_api_key|Incorrect API key|authentication fails|UNAUTHENTICATED/i.test(String(err.message || '')) ? 401 : 402;
+          }
+          throw err;
+        }
+        throw err;
+      }
+    });
+  };
+}
+
+/**
+ * DeepSeek multimodal structured JSON caller (`deepseek-flash` via `https://api.deepseek.com/chat/completions`).
+ */
+export function createDeepSeekJsonCaller({
+  apiKey,
+  baseUrl = DEFAULT_DEEPSEEK_BASE_URL,
+  model = DEFAULT_DEEPSEEK_INTEL_MODEL,
+  fetchImpl = fetch,
+  timeoutMs = 120000,
+} = {}) {
+  return createOpenAiJsonCaller({
+    apiKey,
+    baseUrl,
+    model,
+    providerLabel: 'DeepSeek',
+    includeImageDetail: false,
+    fetchImpl,
+    timeoutMs,
+  });
+}
+
+export function getAvailableIntelProviders(env = process.env) {
+  return {
+    deepseek: {
+      configured: Boolean(env.DEEPSEEK_API_KEY?.trim()),
+      defaultModel: env.DEEPSEEK_INTEL_MODEL?.trim() || DEFAULT_DEEPSEEK_INTEL_MODEL,
+    },
+    openai: {
+      configured: Boolean(env.OPENAI_API_KEY?.trim()),
+      defaultModel: env.OPENAI_INTEL_MODEL?.trim() || DEFAULT_OPENAI_INTEL_MODEL,
+    },
+    gemini: {
+      configured: Boolean(env.GEMINI_INTEL_API_KEY?.trim()),
+      defaultModel: env.GEMINI_INTEL_MODEL?.trim() || DEFAULT_INTEL_MODEL,
+    },
+    gemini_decisions: {
+      configured: Boolean(env.GEMINI_API_KEY?.trim()),
+      defaultModel: env.GEMINI_INTEL_MODEL?.trim() || DEFAULT_INTEL_MODEL,
+    },
+  };
+}
+
+function inferProviderFromModel(model = '') {
+  const m = String(model || '').trim().toLowerCase();
+  if (!m) return '';
+  if (m.startsWith('deepseek')) return 'deepseek';
+  if (m.startsWith('gpt-') || /^o\d/.test(m)) return 'openai';
+  if (m.startsWith('gemini')) return 'gemini';
+  return '';
+}
+
+/**
+ * Resolves the reasoning provider config from env.
+ * `GEMINI_API_KEY` (the Decisions API key) is ONLY used when `providerOverride`
+ * (or `INTEL_PROVIDER`) is explicitly set to `'gemini_decisions'` — Auto mode
+ * NEVER falls back to `GEMINI_API_KEY`.
+ */
+export function resolveIntelReasoningConfig(env = process.env, { providerOverride = '', modelOverride = '' } = {}) {
+  const deepSeekKey = env.DEEPSEEK_API_KEY?.trim();
+  const openAiKey = env.OPENAI_API_KEY?.trim();
+  const geminiIntelKey = env.GEMINI_INTEL_API_KEY?.trim();
+  const geminiDecisionsKey = env.GEMINI_API_KEY?.trim();
+
+  const build = (provider) => {
+    if (provider === 'deepseek' && deepSeekKey) {
+      return {
+        provider: 'deepseek',
+        apiKey: deepSeekKey,
+        baseUrl: env.DEEPSEEK_BASE_URL?.trim() || DEFAULT_DEEPSEEK_BASE_URL,
+        model: modelOverride || env.DEEPSEEK_INTEL_MODEL?.trim() || DEFAULT_DEEPSEEK_INTEL_MODEL,
+        reasoningEffort: '',
+      };
+    }
+    if (provider === 'openai' && openAiKey) {
+      return {
+        provider: 'openai',
+        apiKey: openAiKey,
+        baseUrl: env.OPENAI_BASE_URL?.trim() || DEFAULT_OPENAI_BASE_URL,
+        model: modelOverride || env.OPENAI_INTEL_MODEL?.trim() || DEFAULT_OPENAI_INTEL_MODEL,
+        reasoningEffort: env.OPENAI_REASONING_EFFORT?.trim() || '',
+      };
+    }
+    if (provider === 'gemini' && geminiIntelKey) {
+      return {
+        provider: 'gemini',
+        apiKey: geminiIntelKey,
+        baseUrl: '',
+        model: modelOverride || env.GEMINI_INTEL_MODEL?.trim() || DEFAULT_INTEL_MODEL,
+        reasoningEffort: '',
+      };
+    }
+    if (provider === 'gemini_decisions' && geminiDecisionsKey) {
+      return {
+        provider: 'gemini_decisions',
+        apiKey: geminiDecisionsKey,
+        baseUrl: '',
+        model: modelOverride || env.GEMINI_INTEL_MODEL?.trim() || DEFAULT_INTEL_MODEL,
+        reasoningEffort: '',
+      };
+    }
+    return null;
+  };
+
+  const explicit = String(providerOverride || '').trim().toLowerCase();
+  if (explicit && INTEL_PROVIDERS.includes(explicit)) {
+    return build(explicit);
+  }
+
+  const inferred = inferProviderFromModel(modelOverride);
+  if (inferred) {
+    const picked = build(inferred);
+    if (picked) return picked;
+  }
+
+  const envPreferred = String(env.INTEL_PROVIDER || '').trim().toLowerCase();
+  if (envPreferred && INTEL_PROVIDERS.includes(envPreferred)) {
+    return build(envPreferred);
+  }
+
+  return build('deepseek') || build('openai') || build('gemini') || null;
+}
+
+function buildProofMeta(cropped, baseCaption = '') {
+  if (!cropped) return { caption: '', jsonMeta: {} };
+  const note = cropped.sourceNote || '';
+  const cleanBase = String(baseCaption || '').trim();
+  const caption = cleanBase
+    ? (note && !cleanBase.includes('Cut from ') ? `${cleanBase} — ${note}` : cleanBase)
+    : note;
+  return {
+    caption,
+    jsonMeta: {
+      proof_source_note: note,
+      proof_annotated: Boolean(cropped.annotated),
+      proof_annotations_count: cropped.annotationsCount ?? 0,
+      proof_annotation_notes: Array.isArray(cropped.annotationNotes) ? cropped.annotationNotes : [],
+      proof_total_pages: cropped.totalPages ?? null,
+    },
   };
 }
 
@@ -1378,6 +1822,7 @@ Return JSON:
       "buyer_verify_q": "string (empty if GOOD)",
       "proof_worth_showing": boolean,
       "bbox_norm": [ymin, xmin, ymax, xmax],
+      "highlight_annotations": [{"shape": "circle | rect | line", "bbox_norm": [ymin, xmin, ymax, xmax], "center": [y, x], "radius": 60, "points": [[y, x], [y, x]], "label": "short label (e.g. 'Toilet in NE', 'Main 8m pathway')", "note": "brief explanation of what is circled or traced"}],
       "proof_excerpt": "exact printed label/dimension inside box",
       "proof_caption": "customer-facing caption"
     }
@@ -1410,6 +1855,7 @@ Return JSON:
       "buyer_verify_q": "string (empty if pure visual info or GOOD)",
       "proof_worth_showing": boolean,
       "bbox_norm": [ymin, xmin, ymax, xmax],
+      "highlight_annotations": [{"shape": "circle | rect | line", "bbox_norm": [ymin, xmin, ymax, xmax], "center": [y, x], "radius": 60, "points": [[y, x], [y, x]], "label": "short label", "note": "brief explanation (use 'circle' to circle key spots, 'line'+points for pathways/driveways/setbacks, 'rect' for zones)"}],
       "proof_excerpt": "visible label/text if any",
       "proof_caption": "customer-facing caption"
     }
@@ -1493,7 +1939,8 @@ RULES:
 - VISUAL PROOF: Set "proof_worth_showing": true when a decisive clause, table, stamp, number, or drawing region exists on the attached image. Provide:
   1. "source_page": exact 1-indexed page number matching the label,
   2. "bbox_norm": [ymin, xmin, ymax, xmax] (0..1000 integers, generous enough to read full lines/labels),
-  3. "proof_excerpt": verbatim 8-to-18 word snippet copied EXACTLY as printed (for MuPDF text search lock-on!).
+  3. "proof_excerpt": verbatim 8-to-18 word snippet copied EXACTLY as printed (for MuPDF text search lock-on!),
+  4. "highlight_annotations": array of 1-4 precise marks drawn as RED DOTTED outlines/lines on the proof image with short labels and notes — use "shape": "circle" (with "bbox_norm" or "center"+ "radius") to circle key spots, rooms, defects, dimensions, or stamps; use "shape": "line" + "points": [[y1,x1],[y2,x2],...] to trace pathways, driveways, corridors, fire-tender loops, or setback lines; use "shape": "rect" + "bbox_norm": [ymin,xmin,ymax,xmax] for zones, tables, or clauses. ALWAYS include a concise "note" explaining what is marked.
 
 Return JSON:
 {
@@ -1513,6 +1960,7 @@ Return JSON:
       "proof_worth_showing": boolean,
       "source_page": 1,
       "bbox_norm": [ymin, xmin, ymax, xmax],
+      "highlight_annotations": [{"shape": "circle | rect | line", "bbox_norm": [ymin, xmin, ymax, xmax], "center": [y, x], "radius": 60, "points": [[y, x], [y, x]], "label": "short label", "note": "brief explanation of what is marked"}],
       "proof_excerpt": "exact verbatim text snippet from the page",
       "proof_caption": "clear customer-facing caption"
     }
@@ -1587,6 +2035,7 @@ Return JSON matching:
       "buyer_verify_q": "string (empty if GOOD)",
       "proof_worth_showing": boolean,
       "bbox_norm": [ymin, xmin, ymax, xmax],
+      "highlight_annotations": [{"shape": "circle | rect | line", "bbox_norm": [ymin, xmin, ymax, xmax], "center": [y, x], "radius": 60, "points": [[y, x], [y, x]], "label": "short label", "note": "brief explanation of what is circled or traced"}],
       "proof_excerpt": "exact printed label/dimension inside box",
       "proof_caption": "customer-facing caption under proof image"
     }
@@ -1618,6 +2067,7 @@ Return JSON:
       "buyer_verify_q": "string",
       "proof_worth_showing": boolean,
       "bbox_norm": [ymin, xmin, ymax, xmax],
+      "highlight_annotations": [{"shape": "circle | rect | line", "bbox_norm": [ymin, xmin, ymax, xmax], "center": [y, x], "radius": 60, "points": [[y, x], [y, x]], "label": "short label", "note": "brief explanation (use 'circle' for STP/gates/spots, 'line'+points for pathways/driveways!)"}],
       "proof_excerpt": "exact label visible in crop",
       "proof_caption": "customer-facing caption"
     }
@@ -1662,6 +2112,7 @@ Return JSON:
       "proof_worth_showing": boolean,
       "source_page": 1,
       "bbox_norm": [ymin, xmin, ymax, xmax],
+      "highlight_annotations": [{"shape": "circle | rect | line", "bbox_norm": [ymin, xmin, ymax, xmax], "center": [y, x], "radius": 60, "points": [[y, x], [y, x]], "label": "short label", "note": "brief explanation of what is circled or traced"}],
       "proof_excerpt": "exact verbatim text snippet from the page",
       "proof_caption": "clear customer-facing caption explaining what the cropped document proof shows"
     }
@@ -1746,7 +2197,7 @@ function selectFloorPlansForProject({ detail, projectId, rootOrigin, goodByProje
   return candidates.slice(0, Math.max(0, maxPlans));
 }
 
-function selectProjectVisualAssetsForDeep({ detail, rootOrigin, maxImages = 60 }) {
+function selectProjectVisualAssetsForDeep({ detail, rootOrigin, maxImages = 60, plansOnly = false }) {
   const p = detail?.project || {};
   const assets = [];
   const seenIds = new Set();
@@ -1787,14 +2238,16 @@ function selectProjectVisualAssetsForDeep({ detail, rootOrigin, maxImages = 60 }
     priority: 92,
     solo: true,
   });
-  pushAsset({
-    id: p.satellite_image_latest_id,
-    imageType: 'satellite_image',
-    label: 'Latest Satellite Image',
-    rawUrl: p.satellite_image_latest_signed_url ?? p.satellite_image_latest_url,
-    priority: 90,
-    solo: true,
-  });
+  if (!plansOnly) {
+    pushAsset({
+      id: p.satellite_image_latest_id,
+      imageType: 'satellite_image',
+      label: 'Latest Satellite Image',
+      rawUrl: p.satellite_image_latest_signed_url ?? p.satellite_image_latest_url,
+      priority: 90,
+      solo: true,
+    });
+  }
 
   for (const img of p.project_images ?? detail?.project_images ?? []) {
     if (!img) continue;
@@ -1802,6 +2255,8 @@ function selectProjectVisualAssetsForDeep({ detail, rootOrigin, maxImages = 60 }
     if (imgType === 'brochure' || imgType === 'rera_certificate') continue;
     const id = img.project_image_id ?? img.document_id;
     const isMaster = /master_plan/i.test(imgType);
+    const isFloor = /floor_plan/i.test(imgType);
+    if (plansOnly && !isMaster && !isFloor) continue;
     const isElev = /elevation/i.test(imgType);
     const isSat = /satellite/i.test(imgType);
     const isExt = /exterior/i.test(imgType);
@@ -1812,8 +2267,8 @@ function selectProjectVisualAssetsForDeep({ detail, rootOrigin, maxImages = 60 }
       label: img.caption || img.title || `${imgType.replaceAll('_', ' ')} (${String(id || '').slice(0, 8)})`,
       rawUrl: img.signed_url ?? img.presigned_url ?? img.signedUrl,
       mimeType: img.content_type || 'image/jpeg',
-      priority: isMaster ? 99 : isElev ? 85 : isSat ? 88 : isExt ? 60 : isAmenity ? 50 : 30,
-      solo: isMaster || isElev || isSat,
+      priority: isMaster ? 99 : isFloor ? 94 : isElev ? 85 : isSat ? 88 : isExt ? 60 : isAmenity ? 50 : 30,
+      solo: isMaster || isFloor || isElev || isSat,
     });
   }
 
@@ -1860,8 +2315,7 @@ function findMasterPlanAsset({ detail, reraFiles, classifiedReraIndex, rootOrigi
   }
 
   for (const f of reraFiles) {
-    const pre = classifiedReraIndex.get(f.documentId);
-    const rule = pre || classifyReraByFilename(f.documentLabel, { contentType: f.contentType, fileSizeBytes: f.fileSizeBytes, source: f.source });
+    const rule = classifiedReraIndex.get(f.documentId);
     if (rule?.documentType === 'Master Plan' || rule?.documentType === 'STP Drawing / Report') {
       return {
         id: f.documentId,
@@ -1875,25 +2329,22 @@ function findMasterPlanAsset({ detail, reraFiles, classifiedReraIndex, rootOrigi
   return null;
 }
 
-function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, maxDocs = 8, deep = false }) {
+function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, maxDocs = 8, deep = false, plansOnly = false }) {
   const enriched = [];
   const skipped = [];
   const presentDocTypes = new Set();
-  const skipSet = deep ? DEEP_SKIP_RERA_DOC_TYPES : SKIP_RERA_DOC_TYPES;
-  const metaMap = deep ? DEEP_RERA_DOC_META : RERA_DOC_PRIORITY;
+  const skipSet = deep || plansOnly ? DEEP_SKIP_RERA_DOC_TYPES : SKIP_RERA_DOC_TYPES;
+  const metaMap = deep || plansOnly ? DEEP_RERA_DOC_META : RERA_DOC_PRIORITY;
 
   for (const file of reraFiles) {
-    const indexed = classifiedReraIndex.get(file.documentId);
-    const classified =
-      indexed ||
-      classifyReraByFilename(file.documentLabel, {
-        contentType: file.contentType,
-        fileSizeBytes: file.fileSizeBytes,
-        source: file.source,
-      });
-    const documentType = classified?.documentType || 'Other / Uncategorized';
-    const categoryGroup = classified?.categoryGroup || 'Other / Uncategorized';
+    const classified = classifiedReraIndex.get(file.documentId);
     const cleanLabel = file.documentLabel.replace(/^RERA\s*:\s*/i, '').trim();
+    if (!classified) {
+      skipped.push({ ...file, cleanLabel, documentType: 'Unclassified', categoryGroup: 'Other / Uncategorized', skipReason: 'Not classified by Gemini Decisions API' });
+      continue;
+    }
+    const documentType = classified.documentType || 'Other Document';
+    const categoryGroup = classified.categoryGroup || 'Other Document';
     presentDocTypes.add(documentType);
 
     if (skipSet.has(documentType)) {
@@ -1909,14 +2360,35 @@ function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, 
       continue;
     }
 
-    let meta = metaMap.get(documentType);
-    let bonus = 0;
-    if (/\b(bescom|bwssb|noc|fire|airport|aai|hal|ec|mortgage|litigation|ats|sale_agreement|rera_reply)\b/i.test(cleanLabel)) {
-      bonus += 7;
+    if (plansOnly) {
+      if (documentType === 'Project Brochure') {
+        skipped.push({ ...file, cleanLabel, documentType, categoryGroup, skipReason: 'Brochure skipped in plans_only mode' });
+        continue;
+      }
+      if (!PLAN_ONLY_DOC_TYPES.has(documentType)) {
+        skipped.push({ ...file, cleanLabel, documentType, categoryGroup, skipReason: 'Not a master/floor plan (Decisions API)' });
+        continue;
+      }
+      const isMaster = documentType === 'Master Plan';
+      const meta = metaMap.get(documentType) || (isMaster
+        ? { priority: 90, agentId: 'sharon', domain: 'master_plan', profile: 'drawing', isDrawing: true, keywords: ['master plan', 'site plan', 'setback', 'pathway', 'entry', 'stp'] }
+        : { priority: 85, agentId: 'ananya', domain: documentType === 'Individual Floor Plan' ? 'room_usability' : 'tower_floor_plate', profile: 'drawing', isDrawing: true, keywords: ['floor plan', 'basement', 'lift', 'stair', 'corridor', 'parking', 'bedroom'] });
+      enriched.push({
+        ...file,
+        cleanLabel,
+        documentType,
+        categoryGroup,
+        priority: meta.priority + (isMaster ? 10 : 5),
+        defaultAgentId: meta.agentId,
+        defaultDomain: meta.domain,
+        promptProfile: 'drawing',
+        isDrawing: true,
+        keywords: meta.keywords || [],
+      });
+      continue;
     }
-    if (!meta && (deep || /\b(noc|clearance|approval|sanction|affidavit|agreement|title|deed)\b/i.test(cleanLabel))) {
-      meta = { priority: deep ? 52 : 68, agentId: deep ? 'riya' : 'sana', domain: deep ? 'buyer_advisory' : 'noc_clearance', profile: 'generic', keywords: ['noc', 'valid', 'approval', 'condition'] };
-    }
+
+    const meta = metaMap.get(documentType);
     if (!meta) {
       skipped.push({ ...file, cleanLabel, documentType, categoryGroup, skipReason: 'Unprioritized in standard mode' });
       continue;
@@ -1927,7 +2399,7 @@ function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, 
       cleanLabel,
       documentType,
       categoryGroup,
-      priority: meta.priority + bonus,
+      priority: meta.priority,
       defaultAgentId: meta.agentId,
       defaultDomain: meta.domain,
       promptProfile: meta.profile || 'generic',
@@ -1938,7 +2410,7 @@ function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, 
 
   enriched.sort((a, b) => b.priority - a.priority);
 
-  if (deep) {
+  if (deep || plansOnly) {
     return {
       selected: enriched.slice(0, Math.max(0, maxDocs)),
       skipped,
@@ -1969,10 +2441,8 @@ function selectReraDocumentsForDeepInspection({ reraFiles, classifiedReraIndex, 
 function buildMissingCriticalNocRows({ projectId, projectName, tier, presentDocTypes, reraFiles }) {
   if (reraFiles.length === 0) return [];
   const rows = [];
-  const allLabels = reraFiles.map((f) => f.documentLabel).join(' | ');
 
-  const hasWaterDoc =
-    presentDocTypes.has('Water & Sewage NOC (BWSSB)') || /\b(bwssb|water[ _]?noc|kuwsdb)\b/i.test(allLabels);
+  const hasWaterDoc = presentDocTypes.has('Water & Sewage NOC (BWSSB)');
   if (!hasWaterDoc) {
     rows.push(
       normalizeFactRow({
@@ -2000,8 +2470,7 @@ function buildMissingCriticalNocRows({ projectId, projectName, tier, presentDocT
     );
   }
 
-  const hasPowerDoc =
-    presentDocTypes.has('Electricity NOC (BESCOM)') || /\b(bescom|kptcl|electricity[ _]?noc|power[ _]?noc)\b/i.test(allLabels);
+  const hasPowerDoc = presentDocTypes.has('Electricity NOC (BESCOM)');
   if (!hasPowerDoc) {
     rows.push(
       normalizeFactRow({
@@ -2032,13 +2501,13 @@ function buildMissingCriticalNocRows({ projectId, projectName, tier, presentDocT
   return rows;
 }
 
-function buildReraInventoryAndSkippedRows({ projectId, projectName, tier, reraFiles, skipped = [] }) {
+function buildReraInventoryAndSkippedRows({ projectId, projectName, tier, reraFiles, classifiedReraIndex = new Map(), skipped = [] }) {
   if (!Array.isArray(reraFiles) || reraFiles.length === 0) return [];
   const rows = [];
   const byGroup = {};
   for (const f of reraFiles) {
-    const cls = classifyReraByFilename(f.documentLabel, { contentType: f.contentType, fileSizeBytes: f.fileSizeBytes, source: f.source });
-    const grp = cls?.categoryGroup || 'Other / Uncategorized';
+    const cls = classifiedReraIndex.get(f.documentId);
+    const grp = cls?.categoryGroup || 'Unclassified';
     byGroup[grp] = (byGroup[grp] || 0) + 1;
   }
 
@@ -2121,17 +2590,23 @@ function buildReraInventoryAndSkippedRows({ projectId, projectName, tier, reraFi
 export function createProjectIntelAnalyzer({
   origin = defaultOrigin(),
   client,
+  decisionClient = null,
+  reraClassifier = classifyReraDocument,
+  imageClassifier = analyzeProjectImage,
   fetchImpl = fetch,
   geminiCaller = null,
   geoAnalyzer = analyzeProjectGeoHazards,
   reportsDir = path.resolve(process.cwd(), 'reports'),
   requestDelayMs = 200,
   cookie,
+  s3Config = undefined,
+  intelModel = DEFAULT_INTEL_MODEL,
   verbose = true,
 } = {}) {
   const root = new URL(origin);
   const jobs = new Map();
-  const callGeminiJson = geminiCaller || createGeminiJsonCaller({ client });
+  const activeS3Config = s3Config === undefined ? getS3ConfigFromEnv() : s3Config;
+  const callGeminiJson = geminiCaller || createGeminiJsonCaller({ client, model: intelModel });
 
   const log = (msg) => {
     if (verbose) console.log(`[intel] ${msg}`);
@@ -2174,7 +2649,22 @@ export function createProjectIntelAnalyzer({
     return { detail, rateLimit };
   }
 
-  async function downloadProtectedAsset({ sourceUrl, mimeType, projectId, assetId, refreshType = 'project' }, activeCookie, allowRefresh = true) {
+  async function downloadProtectedAsset(
+    { sourceUrl, s3StorageId = '', mimeType, projectId, assetId, label = '', refreshType = 'project' },
+    activeCookie,
+    allowRefresh = true,
+  ) {
+    if (s3StorageId && activeS3Config) {
+      return fetchS3Object(s3StorageId, activeS3Config, {
+        maxBytes: MAX_S3_DOWNLOAD_BYTES,
+        fetchImpl,
+        fallbackMime: mimeType,
+        label: label || assetId || s3StorageId,
+      });
+    }
+    if (!sourceUrl) {
+      throw makeHttpError(`No downloadable source URL or S3 key for ${label || assetId}`, 404);
+    }
     const { response, bytes: downloadedBytes } = await withRetries(async () => {
       let res;
       try {
@@ -2261,24 +2751,42 @@ export function createProjectIntelAnalyzer({
     activeCookie,
     floorPlanQualityIndex,
     classifiedReraIndex,
+    dbExportProject = null,
+    resumeState = null,
     onTokenUsage = () => {},
     onWarning = () => {},
     onRowsBatch = null,
     onProgress = () => {},
     isCancelled = () => false,
   }) {
-    const deep = mode === 'deep';
+    const plansOnly = mode === 'plans_only';
+    const deep = mode === 'deep' || plansOnly;
     const projectId = project.projectId || project.id;
-    const { detail } = await fetchProjectDetailFull(projectId, activeCookie, { unitLimit: deep ? 200 : 100 });
+    let detail = { project: { project_id: projectId, marketing_name: project.projectName || projectId, tier: project.tier || '' }, unit_types: [] };
+    try {
+      const fetched = await fetchProjectDetailFull(projectId, activeCookie, { unitLimit: deep ? 200 : 100 });
+      detail = fetched.detail;
+    } catch (err) {
+      const needsDetail = domainsSet.has('site') || domainsSet.has('geo') || domainsSet.has('floor_plan');
+      if (!dbExportProject || needsDetail) throw err;
+      onWarning(`Project detail API unavailable for ${project.projectName || projectId} (continuing DB/S3 noc_legal only): ${err.message}`);
+    }
     const p = detail?.project || {};
-    const projectName = p.marketing_name || p.project_name || project.projectName || project.name || projectId;
-    const tier = String(p.tier || detail?.meta?.tier || project.tier || '').toLowerCase();
+    const projectName = p.marketing_name || p.project_name || dbExportProject?.projectName || project.projectName || project.name || projectId;
+    const tier = String(p.tier || detail?.meta?.tier || dbExportProject?.tier || project.tier || '').toLowerCase();
 
     const projectRows = [];
     const usedFactIds = new Set();
     const seenContentKeys = new Set();
+    if (resumeState?.existingProjectRows?.length) {
+      for (const r of resumeState.existingProjectRows) {
+        usedFactIds.add(r.fact_id);
+        projectRows.push(r);
+        seenContentKeys.add(`${r.entity_id}::${r.source_page || ''}::${r.fact_key}::${r.hud_headline.toLowerCase()}`);
+      }
+    }
 
-    const emitRows = async (rows) => {
+    const emitRows = async (rows, tokenMeta = null) => {
       if (!Array.isArray(rows) || rows.length === 0) return;
       const accepted = [];
       for (const rawRow of rows) {
@@ -2289,10 +2797,11 @@ export function createProjectIntelAnalyzer({
           seenContentKeys.add(contentKey);
         }
         accepted.push(normalized);
-        projectRows.push(normalized);
       }
-      if (accepted.length > 0 && onRowsBatch) {
-        await onRowsBatch(accepted);
+      const attributed = tokenMeta ? allocateTokenMetaToRows(accepted, tokenMeta, intelModel) : accepted;
+      for (const row of attributed) projectRows.push(row);
+      if (attributed.length > 0 && onRowsBatch) {
+        await onRowsBatch(attributed);
       }
     };
 
@@ -2305,30 +2814,145 @@ export function createProjectIntelAnalyzer({
     };
 
     let reraBundle = { files: [] };
-    if (domainsSet.has('noc_legal') || domainsSet.has('site')) {
-      try {
-        reraBundle = await fetchGruhaProjectReraFiles(projectId, {
-          origin,
-          tier,
-          fallbackName: projectName,
-          cookie: activeCookie,
-          fetchImpl,
-        });
-      } catch (err) {
-        onWarning(`RERA file list failed for ${projectName}: ${err.message}`);
+    if (domainsSet.has('noc_legal') || domainsSet.has('site') || (plansOnly && domainsSet.has('floor_plan'))) {
+      if (dbExportProject && Array.isArray(dbExportProject.files)) {
+        reraBundle = { files: dbExportProject.files };
+      } else {
+        try {
+          reraBundle = await fetchGruhaProjectReraFiles(projectId, {
+            origin,
+            tier,
+            fallbackName: projectName,
+            cookie: activeCookie,
+            fetchImpl,
+          });
+        } catch (err) {
+          onWarning(`RERA file list failed for ${projectName}: ${err.message}`);
+        }
+      }
+    }
+
+    const doneSections = resumeState?.completedSections || new Set();
+    const doneDocIds = resumeState?.completedDocIds || new Set();
+    const failedDocLabels = resumeState?.failedDocLabels || new Set();
+
+    // Always classify RERA documents via Gemini Decisions API (no filename-rule fallback).
+    const shouldInspectReraDocs = domainsSet.has('noc_legal') || (plansOnly && (domainsSet.has('site') || domainsSet.has('floor_plan')));
+    const projectClassifiedIndex = new Map(classifiedReraIndex);
+    const downloadedDocCache = new Map();
+    let cachedDocBytesTotal = 0;
+    const MAX_CACHED_DOC_BYTES = 180 * 1024 * 1024;
+    if (reraBundle.files.length > 0 && (shouldInspectReraDocs || (domainsSet.has('site') && !deep))) {
+      const filesToClassify = reraBundle.files.filter((file) => {
+        const cleanLabel = file.documentLabel.replace(/^RERA\s*:\s*/i, '').trim();
+        if (doneDocIds.has(file.documentId) && !failedDocLabels.has(cleanLabel)) return false;
+        if (projectClassifiedIndex.has(file.documentId)) return false;
+        if (file.fileSizeBytes !== null && file.fileSizeBytes < 256) {
+          projectClassifiedIndex.set(file.documentId, { categoryGroup: BROKEN_FILE_LABEL, documentType: BROKEN_FILE_LABEL, classificationMethod: 'metadata_empty' });
+          return false;
+        }
+        if (file.contentType !== 'application/pdf' && !IMAGE_MIME_TYPES.has(file.contentType)) {
+          return false;
+        }
+        return true;
+      });
+      if (filesToClassify.length > 0) {
+        if (!decisionClient && reraClassifier === classifyReraDocument) {
+          throw makeHttpError('GEMINI_API_KEY is required to classify documents with Gemini Decisions API (filename fallback has been removed)', 503);
+        }
+        for (let idx = 0; idx < filesToClassify.length; idx++) {
+          if (isCancelled()) break;
+          const file = filesToClassify[idx];
+          const cleanLabel = file.documentLabel.replace(/^RERA\s*:\s*/i, '').trim();
+          reportProgress(`Classifying doc via Gemini Decisions (${idx + 1}/${filesToClassify.length}): ${cleanLabel}`);
+          try {
+            const downloaded = await downloadProtectedAsset(
+              {
+                sourceUrl: file.sourceUrl,
+                s3StorageId: file.s3StorageId || '',
+                mimeType: file.contentType,
+                projectId,
+                assetId: file.documentId,
+                label: cleanLabel,
+                refreshType: 'rera',
+              },
+              activeCookie,
+            );
+            if (!downloaded?.bytes || downloaded.bytes.length === 0 || downloaded.mimeType === 'text/html') {
+              projectClassifiedIndex.set(file.documentId, { categoryGroup: BROKEN_FILE_LABEL, documentType: BROKEN_FILE_LABEL, classificationMethod: 'metadata_empty' });
+              continue;
+            }
+            let textExcerpt = '';
+            let imagePayload = null;
+            let sourceKind = 'metadata';
+            if (downloaded.mimeType === 'application/pdf') {
+              const rendered = renderPdfFirstPageFromBuffer(downloaded.bytes, { scale: 1.2, maxBytes: 4 * 1024 * 1024, maxTextChars: 1500 });
+              if (rendered.encrypted || rendered.pageCount === 0) {
+                projectClassifiedIndex.set(file.documentId, { categoryGroup: BROKEN_FILE_LABEL, documentType: BROKEN_FILE_LABEL, classificationMethod: 'metadata_unreadable' });
+                continue;
+              }
+              textExcerpt = rendered.textExcerpt || '';
+              if (rendered.image?.bytes) {
+                imagePayload = { data: rendered.image.bytes.toString('base64'), mimeType: rendered.image.mimeType };
+                sourceKind = 'pdf_page1';
+              }
+            } else if (IMAGE_MIME_TYPES.has(downloaded.mimeType)) {
+              const norm = normalizeImageForAnalysis(downloaded.bytes, downloaded.mimeType);
+              imagePayload = { data: norm.bytes.toString('base64'), mimeType: norm.mimeType };
+              sourceKind = 'image';
+            }
+
+            const decRes = await withRetries(() => reraClassifier(decisionClient, {
+              projectName,
+              documentLabel: file.documentLabel,
+              contentType: downloaded.mimeType,
+              textExcerpt,
+              image: imagePayload,
+            }));
+            const decIn = Number(decRes?.usage?.total_input_tokens) || 0;
+            const decOut = Number(decRes?.usage?.total_output_tokens) || 0;
+            onTokenUsage(decIn, decOut, {
+              role: 'decisions',
+              model: DECISIONS_MODEL,
+              totalTokens: decIn + decOut,
+              projectId,
+            });
+            const documentType = decRes?.documentType || decRes?.category || 'Other Document';
+            const categoryGroup = decRes?.categoryGroup || 'Other Document';
+            projectClassifiedIndex.set(file.documentId, {
+              categoryGroup,
+              documentType,
+              confidence: Number(decRes?.confidence ?? 0),
+              classificationMethod: `gemini_${sourceKind}`,
+            });
+
+            const worthKeepingBytes = (!plansOnly || PLAN_ONLY_DOC_TYPES.has(documentType)) && documentType !== 'Project Brochure';
+            if (worthKeepingBytes && cachedDocBytesTotal + downloaded.bytes.length <= MAX_CACHED_DOC_BYTES) {
+              downloadedDocCache.set(file.documentId, downloaded);
+              cachedDocBytesTotal += downloaded.bytes.length;
+            }
+            if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
+          } catch (err) {
+            if (isFatalBillingOrAuthError(err)) throw err;
+            onWarning(`Decisions classification failed (${projectName} / ${cleanLabel}): ${err.message}`);
+          }
+        }
       }
     }
 
     // DOMAIN 1: Site Metrics, Master Plan, Elevations, Satellite & Amenities (`site`)
     if (domainsSet.has('site')) {
-      reportProgress('Extracting site metrics & project metadata');
-      await emitRows(extractDeterministicSiteInsights({ projectId, projectName, tier, detail }));
+      if (!doneSections.has('site_meta')) {
+        reportProgress('Extracting site metrics & project metadata');
+        await emitRows(extractDeterministicSiteInsights({ projectId, projectName, tier, detail }));
+      }
 
-      if (deep) {
+      if (deep && !doneSections.has('site_images')) {
         const visualAssets = selectProjectVisualAssetsForDeep({
           detail,
           rootOrigin: root.origin,
           maxImages: maxProjectImages,
+          plansOnly,
         });
         const soloAssets = visualAssets.filter((a) => a.solo);
         const batchAssets = visualAssets.filter((a) => !a.solo);
@@ -2369,7 +2993,7 @@ export function createProjectIntelAnalyzer({
             });
 
             const aiRes = await callGeminiJson({ systemInstruction: DEEP_PROJECT_IMAGE_SYSTEM_PROMPT, parts });
-            onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+            onTokenUsage(aiRes.inputTokens, aiRes.outputTokens, aiRes);
 
             const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 14) : [];
             const batchRows = [];
@@ -2380,6 +3004,9 @@ export function createProjectIntelAnalyzer({
               const factId = allocateFactId({ projectId, entityId: target.asset.id, factKey, sourcePage: 1, usedFactIds, deep: true });
               const parsedBbox = parseNormalizedBbox(f.bbox_norm);
               let savedProof = null;
+              let proofMeta = { caption: '', jsonMeta: {} };
+              const resolvedAgentId = f.agent_id || (target.asset.imageType === 'satellite_image' ? 'karthik' : 'sharon');
+              const resolvedDomain = f.domain || (target.asset.imageType === 'satellite_image' ? 'connectivity_zoning' : /elevation/.test(target.asset.imageType) ? 'elevation_structure' : /amenity/.test(target.asset.imageType) ? 'amenities_common' : 'master_plan');
               if (f.proof_worth_showing && parsedBbox) {
                 const cropped = cropProofFromDocument({
                   bytes: target.downloaded.bytes,
@@ -2387,8 +3014,18 @@ export function createProjectIntelAnalyzer({
                   pageNumber: 1,
                   bboxNorm: parsedBbox,
                   proofExcerpt: f.proof_excerpt || '',
+                  sourceLabel: `${projectName} · ${target.asset.label}`,
+                  agentId: resolvedAgentId,
+                  domain: resolvedDomain,
+                  factKey,
+                  hudHeadline: f.hud_headline || '',
+                  verdict: f.verdict || 'INFO',
+                  annotations: f.highlight_annotations || [],
                 });
-                if (cropped) savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                if (cropped) {
+                  savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                  proofMeta = buildProofMeta(cropped, f.proof_caption || `${target.asset.label} proof`);
+                }
               }
               batchRows.push({
                 fact_id: factId,
@@ -2398,8 +3035,8 @@ export function createProjectIntelAnalyzer({
                 entity_type: 'project_image',
                 entity_id: target.asset.id,
                 entity_label: target.asset.label,
-                agent_id: f.agent_id || (target.asset.imageType === 'satellite_image' ? 'karthik' : 'sharon'),
-                domain: f.domain || (target.asset.imageType === 'satellite_image' ? 'connectivity_zoning' : /elevation/.test(target.asset.imageType) ? 'elevation_structure' : /amenity/.test(target.asset.imageType) ? 'amenities_common' : 'master_plan'),
+                agent_id: resolvedAgentId,
+                domain: resolvedDomain,
                 fact_key: factKey,
                 question_intents: f.question_intents || `${target.asset.imageType}|site|amenities|master plan|layout`,
                 verdict: f.verdict || 'INFO',
@@ -2408,6 +3045,7 @@ export function createProjectIntelAnalyzer({
                 structured_json: {
                   extraction_mode: 'deep',
                   image_type: target.asset.imageType,
+                  ...proofMeta.jsonMeta,
                   ...(f.structured_data || {}),
                 },
                 hud_headline: f.hud_headline,
@@ -2419,13 +3057,14 @@ export function createProjectIntelAnalyzer({
                 source_page: 1,
                 crop_bbox_norm: savedProof ? parsedBbox : '',
                 proof_excerpt: f.proof_excerpt || '',
-                proof_caption: savedProof ? f.proof_caption || `${target.asset.label} proof` : '',
+                proof_caption: savedProof ? proofMeta.caption : '',
                 proof_image_ref: savedProof?.relPath || '',
               });
             }
-            await emitRows(batchRows);
+            await emitRows(batchRows, aiRes);
             if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
           } catch (err) {
+            if (isFatalBillingOrAuthError(err)) throw err;
             onWarning(`Project image inspection failed (${projectName} / ${groupLabel}): ${err.message}`);
           }
           docsCompleted++;
@@ -2436,7 +3075,7 @@ export function createProjectIntelAnalyzer({
         const masterAsset = findMasterPlanAsset({
           detail,
           reraFiles: reraBundle.files,
-          classifiedReraIndex,
+          classifiedReraIndex: projectClassifiedIndex,
           rootOrigin: root.origin,
         });
         const alreadyInspected = deep && projectRows.some((r) => r.source_doc_id === masterAsset?.id);
@@ -2474,7 +3113,7 @@ export function createProjectIntelAnalyzer({
                   { bytes: visionBytes, mimeType: visionMime },
                 ],
               });
-              onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+              onTokenUsage(aiRes.inputTokens, aiRes.outputTokens, aiRes);
 
               const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, deep ? 12 : 2) : [];
               const batchRows = [];
@@ -2482,6 +3121,7 @@ export function createProjectIntelAnalyzer({
                 const factKey = normalizeFactKey(f.fact_key || 'site.master_plan_layout');
                 const factId = allocateFactId({ projectId, entityId: masterAsset.id, factKey, sourcePage: 1, usedFactIds, deep });
                 let savedProof = null;
+                let proofMeta = { caption: '', jsonMeta: {} };
                 const parsedBbox = parseNormalizedBbox(f.bbox_norm);
                 if (f.proof_worth_showing && parsedBbox) {
                   const cropped = cropProofFromDocument({
@@ -2490,9 +3130,17 @@ export function createProjectIntelAnalyzer({
                     pageNumber: 1,
                     bboxNorm: parsedBbox,
                     proofExcerpt: f.proof_excerpt || '',
+                    sourceLabel: `${projectName} · ${masterAsset.label}`,
+                    agentId: 'sharon',
+                    domain: 'master_plan',
+                    factKey,
+                    hudHeadline: f.hud_headline || '',
+                    verdict: f.verdict || 'INFO',
+                    annotations: f.highlight_annotations || [],
                   });
                   if (cropped) {
                     savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                    proofMeta = buildProofMeta(cropped, f.proof_caption || `${projectName} Master Plan proof`);
                   }
                 }
 
@@ -2511,7 +3159,7 @@ export function createProjectIntelAnalyzer({
                   verdict: f.verdict,
                   severity: f.severity,
                   confidence: f.confidence ?? 0.84,
-                  structured_json: f.structured_data || {},
+                  structured_json: { ...proofMeta.jsonMeta, ...(f.structured_data || {}) },
                   hud_headline: f.hud_headline,
                   spoken_answer: f.spoken_answer,
                   buyer_verify_q: f.buyer_verify_q || '',
@@ -2521,11 +3169,11 @@ export function createProjectIntelAnalyzer({
                   source_page: 1,
                   crop_bbox_norm: savedProof ? parsedBbox : '',
                   proof_excerpt: f.proof_excerpt || '',
-                  proof_caption: savedProof ? f.proof_caption || `${projectName} Master Plan proof` : '',
+                  proof_caption: savedProof ? proofMeta.caption : '',
                   proof_image_ref: savedProof?.relPath || '',
                 });
               }
-              await emitRows(batchRows);
+              await emitRows(batchRows, aiRes);
             }
           } catch (err) {
             onWarning(`Master plan vision skipped on ${projectName}: ${err.message}`);
@@ -2535,7 +3183,7 @@ export function createProjectIntelAnalyzer({
     }
 
     // DOMAIN 2: Geo-Location 500m Spatial Hazard & Buffer Scan (`geo`)
-    if (domainsSet.has('geo') && !isCancelled()) {
+    if (domainsSet.has('geo') && !isCancelled() && !doneSections.has('geo')) {
       reportProgress('Scanning 500m OpenStreetMap surroundings');
       try {
         const geoRows = await geoAnalyzer({
@@ -2551,7 +3199,7 @@ export function createProjectIntelAnalyzer({
     }
 
     // DOMAIN 3: Floor-Plan Vaastu & Room Usability (`floor_plan`)
-    if (domainsSet.has('floor_plan') && !isCancelled()) {
+    if (domainsSet.has('floor_plan') && !isCancelled() && !doneSections.has('floor_plan')) {
       if (deep) {
         await emitRows(extractDeterministicUnitTypeInsights({ projectId, projectName, tier, detail }));
       }
@@ -2587,6 +3235,31 @@ export function createProjectIntelAnalyzer({
               maxDimension: 2048,
             });
 
+            // Verify uncached floor-plan images via Gemini Decisions API before reasoning.
+            const alreadyQualityChecked =
+              floorPlanQualityIndex.goodByProject.get(projectId)?.has(plan.imageId) ||
+              floorPlanQualityIndex.badImageIds.has(plan.imageId);
+            if (!alreadyQualityChecked && (decisionClient || imageClassifier !== analyzeProjectImage)) {
+              const decImgRes = await withRetries(() => imageClassifier(
+                decisionClient,
+                { data: normalizedImg.bytes.toString('base64'), mimeType: normalizedImg.mimeType },
+                { projectName, imageType: 'floor_plan' },
+              ));
+              const decIn = Number(decImgRes?.usage?.total_input_tokens) || 0;
+              const decOut = Number(decImgRes?.usage?.total_output_tokens) || 0;
+              onTokenUsage(decIn, decOut, {
+                role: 'decisions',
+                model: DECISIONS_MODEL,
+                totalTokens: decIn + decOut,
+                projectId,
+              });
+              const isFpProb = decImgRes?.answers?.is_floor_plan?.noul;
+              if (typeof isFpProb === 'number' && isFpProb < 0.5) {
+                docsCompleted++;
+                continue;
+              }
+            }
+
             const aiRes = await callGeminiJson({
               systemInstruction: deep ? DEEP_FLOOR_PLAN_SYSTEM_PROMPT : FLOOR_PLAN_SYSTEM_PROMPT,
               parts: [
@@ -2594,7 +3267,7 @@ export function createProjectIntelAnalyzer({
                 { bytes: normalizedImg.bytes, mimeType: normalizedImg.mimeType },
               ],
             });
-            onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+            onTokenUsage(aiRes.inputTokens, aiRes.outputTokens, aiRes);
 
             const findings = Array.isArray(aiRes.data?.findings)
               ? aiRes.data.findings.slice(0, deep ? 20 : 4)
@@ -2606,6 +3279,8 @@ export function createProjectIntelAnalyzer({
               const factId = allocateFactId({ projectId, entityId, factKey, sourcePage: 1, usedFactIds, deep });
               const parsedBbox = parseNormalizedBbox(f.bbox_norm);
               let savedProof = null;
+              let proofMeta = { caption: '', jsonMeta: {} };
+              const resolvedDomain = f.domain === 'vaastu' ? 'vaastu' : 'room_usability';
 
               if (f.proof_worth_showing && parsedBbox) {
                 const cropped = cropProofFromDocument({
@@ -2613,9 +3288,17 @@ export function createProjectIntelAnalyzer({
                   mimeType: downloaded.mimeType,
                   pageNumber: 1,
                   bboxNorm: parsedBbox,
+                  sourceLabel: `${projectName} · ${plan.label}`,
+                  agentId: 'ananya',
+                  domain: resolvedDomain,
+                  factKey,
+                  hudHeadline: f.hud_headline || '',
+                  verdict: f.verdict || 'INFO',
+                  annotations: f.highlight_annotations || [],
                 });
                 if (cropped) {
                   savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                  proofMeta = buildProofMeta(cropped, f.proof_caption || `${plan.label} — cropped floor plan proof`);
                 }
               }
 
@@ -2628,7 +3311,7 @@ export function createProjectIntelAnalyzer({
                 entity_id: entityId,
                 entity_label: plan.label,
                 agent_id: 'ananya',
-                domain: f.domain === 'vaastu' ? 'vaastu' : 'room_usability',
+                domain: resolvedDomain,
                 fact_key: factKey,
                 question_intents: f.question_intents || 'vaastu|washroom|kitchen|bedroom size|room dimensions|balcony|floor plan',
                 verdict: f.verdict,
@@ -2638,6 +3321,7 @@ export function createProjectIntelAnalyzer({
                   ...(deep ? { extraction_mode: 'deep' } : {}),
                   compass_present: aiRes.data?.compass_present ?? null,
                   north_points_to: aiRes.data?.north_points_to ?? null,
+                  ...proofMeta.jsonMeta,
                   ...(f.structured_data || {}),
                 },
                 hud_headline: f.hud_headline,
@@ -2649,14 +3333,15 @@ export function createProjectIntelAnalyzer({
                 source_page: 1,
                 crop_bbox_norm: savedProof ? parsedBbox : '',
                 proof_excerpt: f.proof_excerpt || '',
-                proof_caption: savedProof ? f.proof_caption || `${plan.label} — cropped floor plan proof` : '',
+                proof_caption: savedProof ? proofMeta.caption : '',
                 proof_image_ref: savedProof?.relPath || '',
               });
             }
-            await emitRows(batchRows);
+            await emitRows(batchRows, aiRes);
 
             if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
           } catch (err) {
+            if (isFatalBillingOrAuthError(err)) throw err;
             onWarning(`Floor plan inspection failed (${projectName} / ${plan.label}): ${err.message}`);
           }
           docsCompleted++;
@@ -2664,40 +3349,52 @@ export function createProjectIntelAnalyzer({
       }
     }
 
-    // DOMAIN 4: RERA NOCs, Approvals, Land Title, Drawings, Specs, Financials & ATS (`noc_legal`)
-    if (domainsSet.has('noc_legal') && !isCancelled()) {
+    // DOMAIN 4: RERA NOCs, Approvals, Land Title, Drawings, Specs, Financials & ATS (`noc_legal`),
+    // or Decisions-classified plan PDFs (`Master Plan`, `Floor Plan`, `Individual Floor Plan`) when `mode === 'plans_only'`.
+    if (shouldInspectReraDocs && !isCancelled()) {
       const { selected, skipped, presentDocTypes } = selectReraDocumentsForDeepInspection({
         reraFiles: reraBundle.files,
-        classifiedReraIndex,
+        classifiedReraIndex: projectClassifiedIndex,
         maxDocs: maxDocsPerProject,
         deep,
+        plansOnly,
       });
 
-      await emitRows(
-        buildMissingCriticalNocRows({
-          projectId,
-          projectName,
-          tier,
-          presentDocTypes,
-          reraFiles: reraBundle.files,
-        }),
-      );
+      if (!plansOnly) {
+        await emitRows(
+          buildMissingCriticalNocRows({
+            projectId,
+            projectName,
+            tier,
+            presentDocTypes,
+            reraFiles: reraBundle.files,
+          }),
+        );
+      }
 
-      if (deep) {
-        await emitRows(buildReraInventoryAndSkippedRows({ projectId, projectName, tier, reraFiles: reraBundle.files, skipped }));
+      if (deep && !plansOnly) {
+        await emitRows(buildReraInventoryAndSkippedRows({ projectId, projectName, tier, reraFiles: reraBundle.files, classifiedReraIndex: projectClassifiedIndex, skipped }));
       }
 
       docsTotal += selected.length;
       for (const doc of selected) {
         if (isCancelled()) break;
+        if (doneDocIds.has(doc.documentId) && !failedDocLabels.has(doc.cleanLabel)) {
+          docsCompleted++;
+          continue;
+        }
         reportProgress(`Inspecting RERA doc: ${doc.cleanLabel} (${doc.documentType})`);
         try {
-          const downloaded = await downloadProtectedAsset(
+          const cachedDownload = downloadedDocCache.get(doc.documentId);
+          if (cachedDownload) downloadedDocCache.delete(doc.documentId);
+          const downloaded = cachedDownload || await downloadProtectedAsset(
             {
               sourceUrl: doc.sourceUrl,
+              s3StorageId: doc.s3StorageId || '',
               mimeType: doc.contentType,
               projectId,
               assetId: doc.documentId,
+              label: doc.cleanLabel,
               refreshType: 'rera',
             },
             activeCookie,
@@ -2755,7 +3452,7 @@ export function createProjectIntelAnalyzer({
                   }
 
                   const aiRes = await callGeminiJson({ systemInstruction, parts: promptParts });
-                  onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+                  onTokenUsage(aiRes.inputTokens, aiRes.outputTokens, aiRes);
 
                   const findings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 16) : [];
                   const batchRows = [];
@@ -2768,16 +3465,28 @@ export function createProjectIntelAnalyzer({
                     const parsedBbox = parseNormalizedBbox(f.bbox_norm);
                     let savedProof = null;
                     let resolvedBbox = parsedBbox;
+                    let proofMeta = { caption: '', jsonMeta: {} };
+                    const resolvedAgentId = f.agent_id || doc.defaultAgentId;
+                    const resolvedDomain = f.domain || doc.defaultDomain;
 
                     if (f.proof_worth_showing && (parsedBbox || (f.proof_excerpt && String(f.proof_excerpt).length >= 10))) {
                       const cropped = reader.cropProof({
                         pageNumber: sourcePage,
                         bboxNorm: parsedBbox,
                         proofExcerpt: f.proof_excerpt || '',
+                        sourceLabel: doc.cleanLabel,
+                        totalPages,
+                        agentId: resolvedAgentId,
+                        domain: resolvedDomain,
+                        factKey,
+                        hudHeadline: f.hud_headline || '',
+                        verdict: f.verdict || 'INFO',
+                        annotations: f.highlight_annotations || [],
                       });
                       if (cropped) {
                         resolvedBbox = cropped.bboxNorm || parsedBbox;
                         savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                        proofMeta = buildProofMeta(cropped, f.proof_caption || `${doc.cleanLabel} (Page ${sourcePage})`);
                       }
                     }
 
@@ -2789,8 +3498,8 @@ export function createProjectIntelAnalyzer({
                       entity_type: 'document',
                       entity_id: doc.documentId,
                       entity_label: doc.cleanLabel,
-                      agent_id: f.agent_id || doc.defaultAgentId,
-                      domain: f.domain || doc.defaultDomain,
+                      agent_id: resolvedAgentId,
+                      domain: resolvedDomain,
                       fact_key: factKey,
                       question_intents: f.question_intents || `${doc.documentType.toLowerCase()}|${doc.categoryGroup.toLowerCase()}|rera`,
                       verdict: f.verdict,
@@ -2802,6 +3511,7 @@ export function createProjectIntelAnalyzer({
                         category_group: doc.categoryGroup,
                         total_pages: totalPages,
                         source_batch_pages: batch.pages.map((pg) => pg.pageNumber),
+                        ...proofMeta.jsonMeta,
                         ...(f.structured_data || {}),
                       },
                       hud_headline: f.hud_headline,
@@ -2813,13 +3523,14 @@ export function createProjectIntelAnalyzer({
                       source_page: sourcePage,
                       crop_bbox_norm: savedProof ? resolvedBbox : '',
                       proof_excerpt: f.proof_excerpt || '',
-                      proof_caption: savedProof ? f.proof_caption || `${doc.cleanLabel} (Page ${sourcePage})` : '',
+                      proof_caption: savedProof ? proofMeta.caption : '',
                       proof_image_ref: savedProof?.relPath || '',
                     });
                   }
-                  await emitRows(batchRows);
+                  await emitRows(batchRows, aiRes);
                   if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
                 } catch (batchErr) {
+                  if (isFatalBillingOrAuthError(batchErr)) throw batchErr;
                   onWarning(`RERA page batch failed (${projectName} / ${doc.cleanLabel} ${pageRange}): ${batchErr.message}`);
                 }
                 pagesCompleted += batch.pages.length;
@@ -2874,7 +3585,7 @@ export function createProjectIntelAnalyzer({
               systemInstruction: deep ? buildDeepReraDocSystemPrompt(doc.promptProfile) : RERA_DOC_SYSTEM_PROMPT,
               parts: promptParts,
             });
-            onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+            onTokenUsage(aiRes.inputTokens, aiRes.outputTokens, aiRes);
 
             const findings = Array.isArray(aiRes.data?.findings)
               ? aiRes.data.findings.slice(0, deep ? 14 : 2)
@@ -2887,6 +3598,9 @@ export function createProjectIntelAnalyzer({
               const parsedBbox = parseNormalizedBbox(f.bbox_norm);
               let savedProof = null;
               let resolvedBbox = parsedBbox;
+              let proofMeta = { caption: '', jsonMeta: {} };
+              const resolvedAgentId = f.agent_id || doc.defaultAgentId;
+              const resolvedDomain = f.domain || doc.defaultDomain;
 
               if (f.proof_worth_showing && (parsedBbox || (f.proof_excerpt && String(f.proof_excerpt).length >= 10))) {
                 const cropped = cropProofFromDocument({
@@ -2895,10 +3609,19 @@ export function createProjectIntelAnalyzer({
                   pageNumber: sourcePage,
                   bboxNorm: parsedBbox,
                   proofExcerpt: f.proof_excerpt || '',
+                  sourceLabel: doc.cleanLabel,
+                  totalPages,
+                  agentId: resolvedAgentId,
+                  domain: resolvedDomain,
+                  factKey,
+                  hudHeadline: f.hud_headline || '',
+                  verdict: f.verdict || 'INFO',
+                  annotations: f.highlight_annotations || [],
                 });
                 if (cropped) {
                   resolvedBbox = cropped.bboxNorm || parsedBbox;
                   savedProof = await saveProofCrop({ outputDir: reportsDir, projectId, factId, cropResult: cropped });
+                  proofMeta = buildProofMeta(cropped, f.proof_caption || `${doc.cleanLabel} (Page ${sourcePage})`);
                 }
               }
 
@@ -2910,8 +3633,8 @@ export function createProjectIntelAnalyzer({
                 entity_type: 'document',
                 entity_id: doc.documentId,
                 entity_label: doc.cleanLabel,
-                agent_id: f.agent_id || doc.defaultAgentId,
-                domain: f.domain || doc.defaultDomain,
+                agent_id: resolvedAgentId,
+                domain: resolvedDomain,
                 fact_key: factKey,
                 question_intents: f.question_intents || `${doc.documentType.toLowerCase()}|noc|approval|rera|legal`,
                 verdict: f.verdict,
@@ -2920,6 +3643,7 @@ export function createProjectIntelAnalyzer({
                 structured_json: {
                   document_type: doc.documentType,
                   total_pages: totalPages,
+                  ...proofMeta.jsonMeta,
                   ...(f.structured_data || {}),
                 },
                 hud_headline: f.hud_headline,
@@ -2931,17 +3655,16 @@ export function createProjectIntelAnalyzer({
                 source_page: sourcePage,
                 crop_bbox_norm: savedProof ? resolvedBbox : '',
                 proof_excerpt: f.proof_excerpt || '',
-                proof_caption: savedProof
-                  ? f.proof_caption || `${doc.cleanLabel} (Page ${sourcePage})`
-                  : '',
+                proof_caption: savedProof ? proofMeta.caption : '',
                 proof_image_ref: savedProof?.relPath || '',
               });
             }
-            await emitRows(batchRows);
+            await emitRows(batchRows, aiRes);
 
             if (requestDelayMs > 0) await new Promise((r) => setTimeout(r, requestDelayMs));
           }
         } catch (err) {
+          if (isFatalBillingOrAuthError(err)) throw err;
           onWarning(`RERA doc inspection failed (${projectName} / ${doc.cleanLabel}): ${err.message}`);
         }
         docsCompleted++;
@@ -2949,7 +3672,7 @@ export function createProjectIntelAnalyzer({
     }
 
     // FINAL DEEP PASS: Cross-Document Reconciliation Synthesis (`riya`, `buyer_advisory`)
-    if (deep && !isCancelled() && projectRows.length >= 6) {
+    if (deep && !isCancelled() && projectRows.length >= 6 && (!doneSections.has('synthesis') || failedDocLabels.has('__synthesis__'))) {
       reportProgress('Synthesizing cross-document consistency checks');
       try {
         const digestLines = projectRows.slice(0, 260).map((r) =>
@@ -2961,7 +3684,7 @@ export function createProjectIntelAnalyzer({
             `Project: ${projectName}\nTotal extracted facts so far: ${projectRows.length}\n\nExtracted Fact Digest:\n${digestLines.join('\n')}`,
           ],
         });
-        onTokenUsage(aiRes.inputTokens, aiRes.outputTokens);
+        onTokenUsage(aiRes.inputTokens, aiRes.outputTokens, aiRes);
 
         const synthFindings = Array.isArray(aiRes.data?.findings) ? aiRes.data.findings.slice(0, 14) : [];
         const synthRows = synthFindings.map((f) => {
@@ -2995,8 +3718,9 @@ export function createProjectIntelAnalyzer({
             source_doc_id: projectId,
           };
         });
-        await emitRows(synthRows);
+        await emitRows(synthRows, aiRes);
       } catch (err) {
+        if (isFatalBillingOrAuthError(err)) throw err;
         onWarning(`Cross-document synthesis skipped on ${projectName}: ${err.message}`);
       }
     }
@@ -3030,6 +3754,101 @@ export function createProjectIntelAnalyzer({
     return stats;
   }
 
+  function emptyTokenUsage() {
+    return {
+      reasoning: { calls: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0, byModel: {} },
+      decisions: { calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0, byModel: {} },
+      totalTokens: 0,
+    };
+  }
+
+  function cloneTokenUsage(usage) {
+    const src = usage || emptyTokenUsage();
+    const cloneBucket = (b, includeReasoning) => {
+      const byModel = {};
+      for (const [m, stats] of Object.entries(b?.byModel || {})) {
+        byModel[m] = { ...stats };
+      }
+      return {
+        calls: b?.calls || 0,
+        inputTokens: b?.inputTokens || 0,
+        outputTokens: b?.outputTokens || 0,
+        ...(includeReasoning ? { reasoningTokens: b?.reasoningTokens || 0 } : {}),
+        totalTokens: b?.totalTokens || 0,
+        byModel,
+      };
+    };
+    return {
+      reasoning: cloneBucket(src.reasoning, true),
+      decisions: cloneBucket(src.decisions, false),
+      totalTokens: src.totalTokens || 0,
+    };
+  }
+
+  function recordTokenUsage(job, inputTokens, outputTokens, meta = null) {
+    const inp = Number(inputTokens) || 0;
+    const out = Number(outputTokens) || 0;
+    const thk = Number(meta?.reasoningTokens) || 0;
+    const role = meta?.role === 'decisions' ? 'decisions' : 'reasoning';
+    const modelName = String(meta?.model || (role === 'reasoning' ? intelModel : DECISIONS_MODEL) || 'unknown').trim();
+    const explicitTotal = Number(meta?.totalTokens);
+    const hasSeparateThinking = role === 'reasoning' && /^gemini/i.test(modelName);
+    const tot = Number.isFinite(explicitTotal) && explicitTotal > 0
+      ? explicitTotal
+      : inp + out + (hasSeparateThinking ? thk : 0);
+
+    job.totalInputTokens += inp;
+    job.totalOutputTokens += out;
+
+    if (role === 'decisions' && meta?.projectId) {
+      job.decisionsByProject ??= new Map();
+      const projDec = job.decisionsByProject.get(meta.projectId) || { calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+      projDec.calls += 1;
+      projDec.inputTokens += inp;
+      projDec.outputTokens += out;
+      projDec.totalTokens += tot;
+      job.decisionsByProject.set(meta.projectId, projDec);
+    }
+
+    job.tokenUsage ??= emptyTokenUsage();
+    const bucket = job.tokenUsage[role];
+    bucket.calls += 1;
+    bucket.inputTokens += inp;
+    bucket.outputTokens += out;
+    if (role === 'reasoning') bucket.reasoningTokens += thk;
+    bucket.totalTokens += tot;
+
+    const entry = (bucket.byModel[modelName] ??= role === 'reasoning'
+      ? { calls: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, totalTokens: 0 }
+      : { calls: 0, inputTokens: 0, outputTokens: 0, totalTokens: 0 });
+    entry.calls += 1;
+    entry.inputTokens += inp;
+    entry.outputTokens += out;
+    if (role === 'reasoning') entry.reasoningTokens += thk;
+    entry.totalTokens += tot;
+
+    job.tokenUsage.totalTokens = job.tokenUsage.reasoning.totalTokens + job.tokenUsage.decisions.totalTokens;
+  }
+
+  function logTokenSummary(job) {
+    const u = job.tokenUsage || emptyTokenUsage();
+    const r = u.reasoning;
+    const d = u.decisions;
+    const fmtModels = (byModel) => Object.entries(byModel).map(([m, s]) => `${m}: ${s.totalTokens.toLocaleString()}`).join(', ');
+    const rModels = fmtModels(r.byModel);
+    const dModels = fmtModels(d.byModel);
+    const cachedFiles = [job.cachedDecisionsFiles?.floorPlanCsv, job.cachedDecisionsFiles?.reraCsv].filter(Boolean);
+    const dNote = dModels
+      ? ` [${dModels}]`
+      : cachedFiles.length
+        ? ` [0 live calls — reused cached CSV: ${cachedFiles.join(', ')}]`
+        : ' [0 live calls — no cached Decisions CSVs in reports/]';
+    log(`Token usage breakdown (${job.status}):`);
+    log(`  Reasoning models:  ${r.totalTokens.toLocaleString()} total (${r.inputTokens.toLocaleString()} in, ${r.outputTokens.toLocaleString()} out, ${r.reasoningTokens.toLocaleString()} thinking, ${r.calls} calls)${rModels ? ` [${rModels}]` : ''}`);
+    log(`  Decisions models:  ${d.totalTokens.toLocaleString()} total (${d.inputTokens.toLocaleString()} in, ${d.outputTokens.toLocaleString()} out, ${d.calls} calls)${dNote}`);
+    log(`  Combined total:    ${u.totalTokens.toLocaleString()} tokens`);
+  }
+
   function snapshot(job, since) {
     const decorated = (since !== undefined ? job.results.slice(since) : job.results).map(decorateRowWithProofUrl);
     return {
@@ -3049,6 +3868,8 @@ export function createProjectIntelAnalyzer({
       pagesTotal: job.pagesTotal,
       totalInputTokens: job.totalInputTokens,
       totalOutputTokens: job.totalOutputTokens,
+      tokenUsage: cloneTokenUsage(job.tokenUsage),
+      cachedDecisionsFiles: job.cachedDecisionsFiles ? { ...job.cachedDecisionsFiles } : { floorPlanCsv: null, reraCsv: null },
       stats: computeJobStats(job.results),
       csvPath: job.csvFileName,
       summaryCsvPath: job.summaryCsvFileName,
@@ -3075,14 +3896,39 @@ export function createProjectIntelAnalyzer({
         await writeFile(job.csvFullPath, `${INTEL_CSV_HEADERS.join(',')}\r\n`, 'utf8');
       }
 
-      const [floorPlanQualityIndex, classifiedReraIndex] = await Promise.all([
+      const [floorPlanQualityIndex, classifiedReraCache] = await Promise.all([
         loadFloorPlanQualityIndex(reportsDir),
-        loadClassifiedReraIndex(reportsDir),
+        loadClassifiedReraCache(reportsDir),
       ]);
+      const classifiedReraIndex = classifiedReraCache.byDocId;
+      job.cachedDecisionsFiles = {
+        floorPlanCsv: floorPlanQualityIndex.sourceFileName || null,
+        reraCsv: classifiedReraCache.sourceFileName || null,
+      };
 
       const activeCookie = resolveLiveCookie(cookie);
+      let dbExportMap = null;
       let projectList;
-      if (Array.isArray(job.projectIds) && job.projectIds.length > 0) {
+      if (job.source === 'db_s3' || job.dbExportPath) {
+        const exportPath = job.dbExportPath || path.join(reportsDir, 'rera-db-export.csv');
+        const dbData = await loadDbExportDocumentsByProject(exportPath, {
+          listingPath: job.listingPath || path.resolve(process.cwd(), '.cache', 'gruha-listing-beta.app.gruha.ai-gold_silver_copper.json'),
+          tiers: job.tiers,
+          filterToListing: !(Array.isArray(job.projectIds) && job.projectIds.length > 0),
+        });
+        dbExportMap = dbData.byProject;
+        if (Array.isArray(job.projectIds) && job.projectIds.length > 0) {
+          projectList = job.projectIds.map((id) => {
+            const pid = typeof id === 'string' ? id.trim() : id.projectId;
+            const dbProj = dbExportMap.get(pid);
+            return dbProj
+              ? { projectId: pid, projectName: dbProj.projectName, tier: dbProj.tier }
+              : { projectId: pid, projectName: pid, tier: '' };
+          });
+        } else {
+          projectList = dbData.projects.slice(job.offset, job.maxProjects ? job.offset + job.maxProjects : undefined);
+        }
+      } else if (Array.isArray(job.projectIds) && job.projectIds.length > 0) {
         projectList = job.projectIds.map((id) =>
           typeof id === 'string' ? { projectId: id.trim(), projectName: id.trim(), tier: '' } : id,
         );
@@ -3116,14 +3962,24 @@ export function createProjectIntelAnalyzer({
         }
 
         const pid = project.projectId || project.id;
-        if (completedSet.has(pid)) {
+        if (completedSet.has(pid) && !job.resumeIncomplete) {
           job.projectsCompleted++;
           continue;
         }
 
+        const resumeState = job.resumeIncomplete && checkpoint?.exists && completedSet.has(pid)
+          ? {
+              existingProjectRows: checkpoint.existingRows.filter((r) => r.project_id === pid),
+              completedDocIds: checkpoint.completedDocIdsByProject?.get(pid) ?? new Set(),
+              failedDocLabels: checkpoint.failedDocLabelsByProject?.get(pid) ?? new Set(),
+              completedSections: checkpoint.completedSectionsByProject?.get(pid) ?? new Set(),
+            }
+          : null;
+
+        const isStreamingMode = job.mode === 'deep' || job.mode === 'plans_only';
         job.currentProjectName = project.projectName || pid;
-        job.currentStep = job.mode === 'deep' ? 'Starting deep extraction' : 'Starting extraction';
-        log(`[${job.projectsCompleted + 1}/${job.totalProjects}] Extracting ${job.mode === 'deep' ? 'DEEP ' : ''}multi-agent intelligence for ${job.currentProjectName}...`);
+        job.currentStep = job.mode === 'plans_only' ? 'Starting plans-only extraction' : job.mode === 'deep' ? 'Starting deep extraction' : 'Starting extraction';
+        log(`[${job.projectsCompleted + 1}/${job.totalProjects}] Extracting ${job.mode === 'plans_only' ? 'PLANS-ONLY ' : job.mode === 'deep' ? 'DEEP ' : ''}multi-agent intelligence for ${job.currentProjectName}...`);
 
         let projectSavedCount = 0;
         let projectProofCount = 0;
@@ -3140,7 +3996,7 @@ export function createProjectIntelAnalyzer({
           if (uniqueBatch.length > 0) {
             const chunk = `${uniqueBatch.map(formatIntelCsvRow).join('\r\n')}\r\n`;
             await appendFile(job.csvFullPath, chunk, 'utf8');
-            await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results), 'utf8');
+            await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results, { decisionsByProject: job.decisionsByProject }), 'utf8');
           }
         };
 
@@ -3156,6 +4012,8 @@ export function createProjectIntelAnalyzer({
           activeCookie,
           floorPlanQualityIndex,
           classifiedReraIndex,
+          dbExportProject: dbExportMap?.get(pid) ?? null,
+          resumeState,
           isCancelled: () => job.cancelled,
           onProgress: ({ docsCompleted, docsTotal, pagesCompleted, pagesTotal, currentStep }) => {
             job.docsCompleted = docsCompleted;
@@ -3164,7 +4022,7 @@ export function createProjectIntelAnalyzer({
             job.pagesTotal = pagesTotal;
             job.currentStep = currentStep;
           },
-          onRowsBatch: job.mode === 'deep' ? persistBatch : null,
+          onRowsBatch: isStreamingMode ? persistBatch : null,
           onWarning: (message) => {
             job.warnings.push(message);
             logError(message);
@@ -3178,17 +4036,16 @@ export function createProjectIntelAnalyzer({
               spoken_answer: message, buyer_verify_q: 'Retry this project in a new report when the source is available.',
             }));
           },
-          onTokenUsage: (tokens, outputTokens) => {
-            job.totalInputTokens += Number(tokens) || 0;
-            job.totalOutputTokens += Number(outputTokens) || 0;
+          onTokenUsage: (tokens, outputTokens, meta) => {
+            recordTokenUsage(job, tokens, outputTokens, meta);
           },
         });
-        if (job.mode === 'deep') {
+        if (isStreamingMode) {
           await persistBatch(failureRows);
         } else {
           await persistBatch([...newRows, ...failureRows]);
         }
-        await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results), 'utf8');
+        await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results, { decisionsByProject: job.decisionsByProject }), 'utf8');
 
         job.projectsCompleted++;
         log(
@@ -3196,17 +4053,21 @@ export function createProjectIntelAnalyzer({
         );
       }
 
-      await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results), 'utf8');
+      await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results, { decisionsByProject: job.decisionsByProject }), 'utf8');
       job.currentProjectName = null;
       job.currentStep = null;
       job.status = job.cancelled ? 'cancelled' : 'completed';
       job.finishedAt = Date.now();
       log(`Completed ${job.csvFileName}: ${job.results.length} total insights across ${job.projectsCompleted} projects.`);
+      logTokenSummary(job);
     } catch (err) {
       job.status = 'failed';
       job.error = err?.message || String(err);
+      job.currentStep = null;
       job.finishedAt = Date.now();
+      await writeFile(job.summaryCsvFullPath, formatIntelSummaryCsv(job.results, { decisionsByProject: job.decisionsByProject }), 'utf8').catch(() => {});
       logError(`Job ${job.id} failed: ${job.error}`);
+      logTokenSummary(job);
     }
   }
 
@@ -3218,6 +4079,10 @@ export function createProjectIntelAnalyzer({
 
     start({
       mode = 'standard',
+      source = 'api',
+      dbExportPath = null,
+      listingPath = null,
+      resumeIncomplete = false,
       tiers = POLYGON_TIERS,
       domains = INTEL_DOMAINS,
       maxProjects = 5,
@@ -3233,10 +4098,12 @@ export function createProjectIntelAnalyzer({
       prune();
       const id = randomUUID();
       const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-      const safeMode = mode === 'deep' ? 'deep' : 'standard';
-      const isDeep = safeMode === 'deep';
+      const safeMode = INTEL_MODES.includes(mode) ? mode : 'standard';
+      const safeSource = source === 'db_s3' ? 'db_s3' : 'api';
+      const isDeep = safeMode === 'deep' || safeMode === 'plans_only';
+      const modeTag = safeMode === 'plans_only' ? 'plans-only-' : safeMode === 'deep' ? 'deep-' : '';
 
-      let csvFileName = `agent-intelligence-${isDeep ? 'deep-' : ''}${stamp}-${id.slice(0, 8)}.csv`;
+      let csvFileName = `agent-intelligence-${modeTag}${stamp}-${id.slice(0, 8)}.csv`;
       let resumeFullPath = null;
       let resumedFromCsv = null;
       if (resumeCsv) {
@@ -3262,6 +4129,10 @@ export function createProjectIntelAnalyzer({
         status: 'running',
         cancelled: false,
         mode: safeMode,
+        source: safeSource,
+        dbExportPath,
+        listingPath,
+        resumeIncomplete: Boolean(resumeIncomplete),
         tiers: Array.isArray(tiers) && tiers.length > 0 ? tiers : POLYGON_TIERS,
         domains: validDomains.length > 0 ? validDomains : INTEL_DOMAINS,
         maxProjects: maxProjects ? Math.max(1, Number(maxProjects)) : undefined,
@@ -3289,6 +4160,9 @@ export function createProjectIntelAnalyzer({
         pagesTotal: 0,
         totalInputTokens: 0,
         totalOutputTokens: 0,
+        tokenUsage: emptyTokenUsage(),
+        decisionsByProject: new Map(),
+        cachedDecisionsFiles: { floorPlanCsv: null, reraCsv: null },
         csvFileName,
         csvFullPath: resumeFullPath ?? path.join(reportsDir, csvFileName),
         summaryCsvFileName,
@@ -3325,7 +4199,7 @@ export function createProjectIntelAnalyzer({
       if (!job) return null;
       return {
         fileName: summary ? job.summaryCsvFileName : job.csvFileName,
-        csv: summary ? formatIntelSummaryCsv(job.results) : formatIntelCsv(job.results),
+        csv: summary ? formatIntelSummaryCsv(job.results, { decisionsByProject: job.decisionsByProject }) : formatIntelCsv(job.results),
       };
     },
 

@@ -243,7 +243,93 @@ function expandAndClampCropRect(rect, pageBounds, { padRatio = 0.12, minWidthRat
   ];
 }
 
-function rasterizeSubRect(page, cropRect, scale) {
+function parseNormalizedPoint(raw) {
+  let y;
+  let x;
+  if (Array.isArray(raw) && raw.length >= 2) {
+    y = Number(raw[0]);
+    x = Number(raw[1]);
+  } else if (raw && typeof raw === 'object') {
+    y = Number(raw.y ?? raw.ymin ?? raw.top);
+    x = Number(raw.x ?? raw.xmin ?? raw.left);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(y) || !Number.isFinite(x)) return null;
+  if (Math.max(Math.abs(y), Math.abs(x)) <= 1.05 && Math.max(y, x) > 0) {
+    y *= 1000;
+    x *= 1000;
+  }
+  return [clamp(Math.round(y), 0, 1000), clamp(Math.round(x), 0, 1000)];
+}
+
+/**
+ * Normalizes optional model-provided visual annotations (red dotted circles, boxes, or pathway lines)
+ * in full-page normalized coordinates (`0..1000`, `[ymin, xmin, ymax, xmax]`, `center`+`radius`, or `[[y, x], ...]`).
+ */
+export function normalizeProofAnnotations(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const label = String(item.label ?? item.text ?? item.title ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 42);
+    const note = String(item.note ?? item.description ?? item.reason ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 110);
+    const shapeRaw = String(item.shape ?? item.type ?? '').trim().toLowerCase();
+    const rawPoints = Array.isArray(item.points) ? item.points.map(parseNormalizedPoint).filter(Boolean) : [];
+    let bbox = parseNormalizedBbox(item.bbox_norm ?? item.bboxNorm ?? item.bbox);
+
+    if (!bbox && item.center && (item.radius !== undefined || item.r !== undefined)) {
+      const cpt = parseNormalizedPoint(item.center);
+      let r = Number(item.radius ?? item.r);
+      if (cpt && Number.isFinite(r) && r > 0) {
+        if (r <= 1.05) r *= 1000;
+        r = clamp(r, 15, 450);
+        bbox = [
+          clamp(Math.round(cpt[0] - r), 0, 1000),
+          clamp(Math.round(cpt[1] - r), 0, 1000),
+          clamp(Math.round(cpt[0] + r), 0, 1000),
+          clamp(Math.round(cpt[1] + r), 0, 1000),
+        ];
+      }
+    }
+
+    if (rawPoints.length >= 2) {
+      out.push({
+        shape: shapeRaw === 'polygon' || shapeRaw === 'poly' ? 'polygon' : 'line',
+        points: rawPoints.slice(0, 20),
+        bboxNorm: bbox,
+        label,
+        note,
+      });
+    } else if (bbox) {
+      const isCircle = ['circle', 'ellipse', 'oval', 'ring'].includes(shapeRaw);
+      out.push({
+        shape: isCircle ? 'circle' : 'rect',
+        points: [],
+        bboxNorm: bbox,
+        label,
+        note,
+      });
+    }
+    if (out.length >= 6) break;
+  }
+  return out;
+}
+
+function formatMethodLabel(method) {
+  if (method === 'hybrid') return 'hybrid text+vision lock-on';
+  if (method === 'text_search') return 'PDF text lock-on';
+  if (method === 'vision_bbox') return 'vision region';
+  return method || 'crop';
+}
+
+function rasterizeSubRect(page, cropRect, scale, { asJpegQuality = 0 } = {}) {
   const pixBounds = [
     Math.floor(cropRect[0] * scale),
     Math.floor(cropRect[1] * scale),
@@ -260,11 +346,303 @@ function rasterizeSubRect(page, cropRect, scale) {
     return {
       width: pixmap.getWidth(),
       height: pixmap.getHeight(),
-      pngBytes: Buffer.from(pixmap.asPNG()),
+      jpegBytes: asJpegQuality > 0 ? Buffer.from(pixmap.asJPEG(asJpegQuality)) : null,
+      pngBytes: asJpegQuality > 0 ? null : Buffer.from(pixmap.asPNG()),
     };
   } finally {
     safeDestroy(device);
     safeDestroy(pixmap);
+  }
+}
+
+function buildAnnotatedOverlayPdf({
+  jpegBytes,
+  imgWidth,
+  imgHeight,
+  pageBounds,
+  paddedRect,
+  targetRect,
+  resolvedBboxNorm,
+  pageNumber,
+  pageCount,
+  sourceLabel,
+  agentId,
+  domain,
+  factKey,
+  hudHeadline,
+  verdict,
+  method,
+  annotations,
+}) {
+  const [px0, py0, px1, py1] = pageBounds;
+  const pw = Math.max(1, px1 - px0);
+  const ph = Math.max(1, py1 - py0);
+  const [cx0, cy0, cx1, cy1] = paddedRect;
+  const cw = Math.max(1, cx1 - cx0);
+  const ch = Math.max(1, cy1 - cy0);
+
+  const canvasW = Math.max(780, imgWidth);
+  const uiScale = clamp(canvasW / 920, 1.0, 1.38);
+  const topH = Math.round(34 * uiScale);
+  const noteLines = (Array.isArray(annotations) ? annotations : [])
+    .map((ann, idx) => {
+      const text = [ann.label, ann.note].filter(Boolean).join(': ');
+      return text ? `${annotations.length > 1 ? `${idx + 1}. ` : ''}${text}` : '';
+    })
+    .filter(Boolean);
+  const hasNotesRow = noteLines.length > 0;
+  const footerH = Math.round((hasNotesRow ? 92 : 74) * uiScale);
+  const canvasH = topH + imgHeight + footerH;
+  const imgX0 = Math.round((canvasW - imgWidth) / 2);
+  const imgY0 = footerH;
+  const imgY1 = footerH + imgHeight;
+
+  const pagePtToCanvas = (rx, ry) => {
+    const u = clamp((rx - cx0) / cw, 0, 1);
+    const v = clamp((ry - cy0) / ch, 0, 1);
+    return [imgX0 + u * imgWidth, imgY1 - v * imgHeight];
+  };
+  const normPtToCanvas = (yNorm, xNorm) =>
+    pagePtToCanvas(px0 + (xNorm / 1000) * pw, py0 + (yNorm / 1000) * ph);
+
+  const cmds = [];
+
+  // Canvas background & cropped proof image placement
+  cmds.push(`0.95 0.96 0.98 rg 0 0 ${canvasW} ${canvasH} re f`);
+  cmds.push(`q ${imgWidth} 0 0 ${imgHeight} ${imgX0} ${imgY0} cm /Im1 Do Q`);
+  // Subtle frame around the cut image
+  cmds.push(`0.76 0.80 0.86 RG 1 w ${imgX0} ${imgY0} ${imgWidth} ${imgHeight} re S`);
+
+  const drawLabelPill = (text, anchorX, anchorY, preferredBelow = false) => {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim().slice(0, 44);
+    if (!clean) return;
+    const fontSize = Math.round(10.5 * uiScale);
+    const pillW = Math.min(canvasW - 16, Math.max(48, Math.round(clean.length * fontSize * 0.56) + Math.round(16 * uiScale)));
+    const pillH = fontSize + Math.round(10 * uiScale);
+    let bx = clamp(anchorX, imgX0 + 6, imgX0 + imgWidth - pillW - 6);
+    let by = preferredBelow ? anchorY - pillH - 8 : anchorY + 8;
+    if (by + pillH > imgY1 - 4) by = anchorY - pillH - 8;
+    if (by < imgY0 + 4) by = imgY0 + 8;
+    by = clamp(by, imgY0 + 4, imgY1 - pillH - 4);
+    // White outer border + bright red fill for high contrast over any floor plan or photo
+    cmds.push(`q`);
+    cmds.push(`1 1 1 rg ${(bx - 1.5).toFixed(1)} ${(by - 1.5).toFixed(1)} ${(pillW + 3).toFixed(1)} ${(pillH + 3).toFixed(1)} re f`);
+    cmds.push(`0.84 0.11 0.11 rg ${bx.toFixed(1)} ${by.toFixed(1)} ${pillW.toFixed(1)} ${pillH.toFixed(1)} re f`);
+    cmds.push(`BT /F1 ${fontSize} Tf 1 1 1 rg ${(bx + Math.round(8 * uiScale)).toFixed(1)} ${(by + Math.round(6 * uiScale)).toFixed(1)} Td (${escapePdfString(clean)}) Tj ET`);
+    cmds.push(`Q`);
+  };
+
+  const drawDottedRect = (x0, yBot, x1, yTop) => {
+    const rw = Math.max(6, x1 - x0);
+    const rh = Math.max(6, yTop - yBot);
+    cmds.push(`q 1 J 1 j`);
+    cmds.push(`[8 5] 0 d 1 1 1 RG ${(5.2 * uiScale).toFixed(1)} w ${x0.toFixed(1)} ${yBot.toFixed(1)} ${rw.toFixed(1)} ${rh.toFixed(1)} re S`);
+    cmds.push(`[8 5] 0 d 0.86 0.11 0.11 RG ${(2.8 * uiScale).toFixed(1)} w ${x0.toFixed(1)} ${yBot.toFixed(1)} ${rw.toFixed(1)} ${rh.toFixed(1)} re S`);
+    cmds.push(`Q`);
+  };
+
+  const drawDottedEllipse = (x0, yBot, x1, yTop) => {
+    const cx = (x0 + x1) / 2;
+    const cy = (yBot + yTop) / 2;
+    const rx = Math.max(12, ((x1 - x0) / 2) * 1.08);
+    const ry = Math.max(12, ((yTop - yBot) / 2) * 1.08);
+    const k = 0.5522847498;
+    const pathOps = [
+      `${(cx + rx).toFixed(1)} ${cy.toFixed(1)} m`,
+      `${(cx + rx).toFixed(1)} ${(cy + k * ry).toFixed(1)} ${(cx + k * rx).toFixed(1)} ${(cy + ry).toFixed(1)} ${cx.toFixed(1)} ${(cy + ry).toFixed(1)} c`,
+      `${(cx - k * rx).toFixed(1)} ${(cy + ry).toFixed(1)} ${(cx - rx).toFixed(1)} ${(cy + k * ry).toFixed(1)} ${(cx - rx).toFixed(1)} ${cy.toFixed(1)} c`,
+      `${(cx - rx).toFixed(1)} ${(cy - k * ry).toFixed(1)} ${(cx - k * rx).toFixed(1)} ${(cy - ry).toFixed(1)} ${cx.toFixed(1)} ${(cy - ry).toFixed(1)} c`,
+      `${(cx + k * rx).toFixed(1)} ${(cy - ry).toFixed(1)} ${(cx + rx).toFixed(1)} ${(cy - k * ry).toFixed(1)} ${(cx + rx).toFixed(1)} ${cy.toFixed(1)} c`,
+    ].join(' ');
+    cmds.push(`q 1 J 1 j`);
+    cmds.push(`[8 5] 0 d 1 1 1 RG ${(5.2 * uiScale).toFixed(1)} w ${pathOps} S`);
+    cmds.push(`[8 5] 0 d 0.86 0.11 0.11 RG ${(2.8 * uiScale).toFixed(1)} w ${pathOps} S`);
+    cmds.push(`Q`);
+  };
+
+  const drawDottedPolyline = (pts, closed = false) => {
+    if (pts.length < 2) return;
+    const pathOps = [
+      `${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)} m`,
+      ...pts.slice(1).map(([x, y]) => `${x.toFixed(1)} ${y.toFixed(1)} l`),
+      ...(closed ? ['h'] : []),
+    ].join(' ');
+    cmds.push(`q 1 J 1 j`);
+    cmds.push(`[8 5] 0 d 1 1 1 RG ${(5.6 * uiScale).toFixed(1)} w ${pathOps} S`);
+    cmds.push(`[8 5] 0 d 0.86 0.11 0.11 RG ${(3.0 * uiScale).toFixed(1)} w ${pathOps} S`);
+    // Endpoint dots highlight pathway start/end clearly
+    if (!closed) {
+      for (const pt of [pts[0], pts[pts.length - 1]]) {
+        cmds.push(`1 1 1 rg ${pdfCircleCommands(pt[0], pt[1], 5.6 * uiScale)} f`);
+        cmds.push(`0.86 0.11 0.11 rg ${pdfCircleCommands(pt[0], pt[1], 3.8 * uiScale)} f`);
+      }
+    }
+    cmds.push(`Q`);
+  };
+
+  // Render explicit annotations if provided; otherwise draw one red dotted box around targetRect.
+  const effectiveAnnotations = Array.isArray(annotations) && annotations.length > 0 ? annotations : [];
+  if (effectiveAnnotations.length > 0) {
+    effectiveAnnotations.forEach((ann, idx) => {
+      const prefix = effectiveAnnotations.length > 1 ? `${idx + 1}. ` : '';
+      const label = ann.label ? `${prefix}${ann.label}` : (effectiveAnnotations.length > 1 ? `#${idx + 1}` : (hudHeadline || 'Marked area'));
+      if ((ann.shape === 'line' || ann.shape === 'polygon') && ann.points.length >= 2) {
+        const canvasPts = ann.points.map(([yn, xn]) => normPtToCanvas(yn, xn));
+        drawDottedPolyline(canvasPts, ann.shape === 'polygon');
+        let mid;
+        if (canvasPts.length === 2) {
+          mid = [(canvasPts[0][0] + canvasPts[1][0]) / 2, (canvasPts[0][1] + canvasPts[1][1]) / 2];
+        } else {
+          const i = Math.floor(canvasPts.length / 2);
+          mid = canvasPts[i];
+        }
+        drawLabelPill(label, mid[0] - Math.round(52 * uiScale), mid[1] + Math.round(14 * uiScale), false);
+      } else if (ann.bboxNorm) {
+        const [yn0, xn0, yn1, xn1] = ann.bboxNorm;
+        const [ax0, ayTop] = normPtToCanvas(yn0, xn0);
+        const [ax1, ayBot] = normPtToCanvas(yn1, xn1);
+        const bx0 = Math.min(ax0, ax1);
+        const bx1 = Math.max(ax0, ax1);
+        const byBot = Math.min(ayBot, ayTop);
+        const byTop = Math.max(ayBot, ayTop);
+        if (ann.shape === 'circle') {
+          drawDottedEllipse(bx0, byBot, bx1, byTop);
+          const circleTop = (byBot + byTop) / 2 + Math.max(12, ((byTop - byBot) / 2) * 1.08);
+          drawLabelPill(label, (bx0 + bx1) / 2 - Math.round(42 * uiScale), circleTop, false);
+        } else {
+          drawDottedRect(bx0, byBot, bx1, byTop);
+          drawLabelPill(label, bx0, byTop, false);
+        }
+      }
+    });
+  } else if (targetRect) {
+    const [tx0, tyTop] = pagePtToCanvas(targetRect[0], targetRect[1]);
+    const [tx1, tyBot] = pagePtToCanvas(targetRect[2], targetRect[3]);
+    let x0 = Math.min(tx0, tx1);
+    let x1 = Math.max(tx0, tx1);
+    let yBot = Math.min(tyBot, tyTop);
+    let yTop = Math.max(tyBot, tyTop);
+    // Keep border neatly visible inside crop edges if target fills whole crop
+    if (x0 <= imgX0 + 3 && x1 >= imgX0 + imgWidth - 3 && yBot <= imgY0 + 3 && yTop >= imgY1 - 3) {
+      x0 += 10; x1 -= 10; yBot += 10; yTop -= 10;
+    }
+    drawDottedRect(x0, yBot, x1, yTop);
+    const autoLabel = String(hudHeadline || 'Marked proof area').slice(0, 40);
+    drawLabelPill(autoLabel, x0, yTop, yTop > imgY1 - 32);
+  }
+
+  // Top Provenance Banner (dark slate, white crisp text)
+  const topY = imgY1;
+  cmds.push(`0.08 0.12 0.20 rg 0 ${topY} ${canvasW} ${topH} re f`);
+  cmds.push(`0.86 0.11 0.11 rg 0 ${topY} ${Math.round(6 * uiScale)} ${topH} re f`);
+  const srcName = String(sourceLabel || 'Source document').trim().slice(0, 68);
+  const pageText = pageCount > 1 ? `Page ${pageNumber} of ${pageCount}` : `Page ${pageNumber}`;
+  const regionText = `Region y:${resolvedBboxNorm[0]}-${resolvedBboxNorm[2]}, x:${resolvedBboxNorm[1]}-${resolvedBboxNorm[3]}`;
+  const topLine = `CUT FROM: ${srcName}   |   ${pageText}   |   ${regionText}`;
+  cmds.push(`BT /F1 ${Math.round(10.5 * uiScale)} Tf 1 1 1 rg ${Math.round(16 * uiScale)} ${topY + Math.round(12 * uiScale)} Td (${escapePdfString(topLine.slice(0, 128))}) Tj ET`);
+
+  // Bottom Context Footer + Page Locator Mini-Map
+  cmds.push(`0.98 0.99 1.00 rg 0 0 ${canvasW} ${footerH} re f`);
+  cmds.push(`0.80 0.84 0.90 RG 1 w 0 ${footerH} m ${canvasW} ${footerH} l S`);
+
+  // Mini-map on bottom-right showing WHERE on the full page this proof was cut from
+  const maxMiniW = Math.round(48 * uiScale);
+  const maxMiniH = Math.round(54 * uiScale);
+  const aspect = pw / ph;
+  const miniW = aspect >= maxMiniW / maxMiniH ? maxMiniW : Math.max(22, Math.round(maxMiniH * aspect));
+  const miniH = aspect >= maxMiniW / maxMiniH ? Math.max(22, Math.round(maxMiniW / aspect)) : maxMiniH;
+  const miniX = canvasW - miniW - Math.round(14 * uiScale);
+  const miniY = Math.round((footerH - miniH) / 2);
+  cmds.push(`1 1 1 rg ${miniX} ${miniY} ${miniW} ${miniH} re f`);
+  cmds.push(`0.55 0.62 0.72 RG 1 w ${miniX} ${miniY} ${miniW} ${miniH} re S`);
+  const cutX = miniX + (resolvedBboxNorm[1] / 1000) * miniW;
+  const cutW = Math.max(5, ((resolvedBboxNorm[3] - resolvedBboxNorm[1]) / 1000) * miniW);
+  const cutH = Math.max(5, ((resolvedBboxNorm[2] - resolvedBboxNorm[0]) / 1000) * miniH);
+  const cutY = miniY + miniH - (resolvedBboxNorm[2] / 1000) * miniH;
+  cmds.push(`0.99 0.85 0.85 rg ${cutX.toFixed(1)} ${cutY.toFixed(1)} ${cutW.toFixed(1)} ${cutH.toFixed(1)} re f`);
+  cmds.push(`0.86 0.11 0.11 RG 1.4 w ${cutX.toFixed(1)} ${cutY.toFixed(1)} ${cutW.toFixed(1)} ${cutH.toFixed(1)} re S`);
+  const miniLabelX = miniX - Math.round(58 * uiScale);
+  cmds.push(`BT /F2 ${Math.round(8.2 * uiScale)} Tf 0.38 0.44 0.52 rg ${miniLabelX} ${(miniY + miniH / 2 + 4 * uiScale).toFixed(1)} Td (Full page) Tj ET`);
+  cmds.push(`BT /F1 ${Math.round(8.2 * uiScale)} Tf 0.15 0.20 0.30 rg ${miniLabelX} ${(miniY + miniH / 2 - 8 * uiScale).toFixed(1)} Td (${escapePdfString(`p.${pageNumber}/${pageCount}`)}) Tj ET`);
+
+  const textMaxChars = Math.max(55, Math.floor((miniLabelX - 24 * uiScale) / (5.4 * uiScale)));
+  const line1Parts = [
+    verdict ? `[${verdict}]` : '',
+    hudHeadline || 'Visual evidence proof crop',
+  ].filter(Boolean);
+  const line2Parts = [
+    agentId ? `Agent: ${String(agentId).toUpperCase()}` : '',
+    domain ? `Domain: ${domain}` : '',
+    factKey ? `Key: ${factKey}` : '',
+  ].filter(Boolean);
+  const line3 = `Method: ${formatMethodLabel(method)}  |  Red dotted circles / boxes / lines mark the referenced area`;
+  if (hasNotesRow) {
+    const notesSummary = `Notes: ${noteLines.join('   ;   ')}`;
+    cmds.push(`BT /F1 ${Math.round(11.5 * uiScale)} Tf 0.08 0.12 0.20 rg ${Math.round(14 * uiScale)} ${Math.round(68 * uiScale)} Td (${escapePdfString(line1Parts.join(' ').slice(0, textMaxChars))}) Tj ET`);
+    cmds.push(`BT /F2 ${Math.round(9.3 * uiScale)} Tf 0.28 0.34 0.44 rg ${Math.round(14 * uiScale)} ${Math.round(50 * uiScale)} Td (${escapePdfString((line2Parts.join('   |   ') || 'Multi-agent intelligence proof').slice(0, textMaxChars + 18))}) Tj ET`);
+    cmds.push(`BT /F1 ${Math.round(9.0 * uiScale)} Tf 0.55 0.08 0.08 rg ${Math.round(14 * uiScale)} ${Math.round(32 * uiScale)} Td (${escapePdfString(notesSummary.slice(0, textMaxChars + 34))}) Tj ET`);
+    cmds.push(`BT /F2 ${Math.round(8.2 * uiScale)} Tf 0.45 0.16 0.16 rg ${Math.round(14 * uiScale)} ${Math.round(14 * uiScale)} Td (${escapePdfString(line3.slice(0, textMaxChars + 34))}) Tj ET`);
+  } else {
+    cmds.push(`BT /F1 ${Math.round(11.5 * uiScale)} Tf 0.08 0.12 0.20 rg ${Math.round(14 * uiScale)} ${Math.round(50 * uiScale)} Td (${escapePdfString(line1Parts.join(' ').slice(0, textMaxChars))}) Tj ET`);
+    cmds.push(`BT /F2 ${Math.round(9.5 * uiScale)} Tf 0.28 0.34 0.44 rg ${Math.round(14 * uiScale)} ${Math.round(33 * uiScale)} Td (${escapePdfString((line2Parts.join('   |   ') || 'Multi-agent intelligence proof').slice(0, textMaxChars + 18))}) Tj ET`);
+    cmds.push(`BT /F2 ${Math.round(8.5 * uiScale)} Tf 0.62 0.12 0.12 rg ${Math.round(14 * uiScale)} ${Math.round(15 * uiScale)} Td (${escapePdfString(line3.slice(0, textMaxChars + 26))}) Tj ET`);
+  }
+
+  const streamBuf = Buffer.from(cmds.join('\n'), 'utf8');
+  const headerChunks = [];
+  const pushStr = (s) => headerChunks.push(Buffer.from(s, 'utf8'));
+
+  const objects = [];
+  const addObj = (bodyBuf) => objects.push(bodyBuf);
+
+  addObj(Buffer.from('1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n', 'utf8'));
+  addObj(Buffer.from('2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n', 'utf8'));
+  addObj(Buffer.from(`3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 ${canvasW} ${canvasH}] /Resources << /Font << /F1 5 0 R /F2 6 0 R >> /XObject << /Im1 7 0 R >> >> /Contents 4 0 R >> endobj\n`, 'utf8'));
+  addObj(Buffer.concat([Buffer.from(`4 0 obj << /Length ${streamBuf.length} >> stream\n`, 'utf8'), streamBuf, Buffer.from('\nendstream endobj\n', 'utf8')]));
+  addObj(Buffer.from('5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >> endobj\n', 'utf8'));
+  addObj(Buffer.from('6 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n', 'utf8'));
+  addObj(Buffer.concat([
+    Buffer.from(`7 0 obj << /Type /XObject /Subtype /Image /Width ${imgWidth} /Height ${imgHeight} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpegBytes.length} >> stream\n`, 'utf8'),
+    jpegBytes,
+    Buffer.from('\nendstream endobj\n', 'utf8'),
+  ]));
+
+  pushStr('%PDF-1.4\n');
+  let offset = Buffer.byteLength('%PDF-1.4\n', 'utf8');
+  const offsets = [0];
+  for (const objBuf of objects) {
+    offsets.push(offset);
+    headerChunks.push(objBuf);
+    offset += objBuf.length;
+  }
+  const xrefPos = offset;
+  let trailer = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i < offsets.length; i++) {
+    trailer += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  trailer += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefPos}\n%%EOF\n`;
+  pushStr(trailer);
+  return Buffer.concat(headerChunks);
+}
+
+function renderPdfBufferToImage(pdfBytes, maxOutputBytes) {
+  let doc;
+  let page;
+  let pixmap;
+  try {
+    doc = mupdf.Document.openDocument(pdfBytes, 'application/pdf');
+    page = doc.loadPage(0);
+    pixmap = page.toPixmap(mupdf.Matrix.identity, mupdf.ColorSpace.DeviceRGB, false);
+    const pngBytes = Buffer.from(pixmap.asPNG());
+    if (pngBytes.length <= maxOutputBytes) {
+      return { bytes: pngBytes, mimeType: 'image/png', ext: 'png', width: pixmap.getWidth(), height: pixmap.getHeight() };
+    }
+    const jpegBytes = Buffer.from(pixmap.asJPEG(88));
+    return { bytes: jpegBytes, mimeType: 'image/jpeg', ext: 'jpg', width: pixmap.getWidth(), height: pixmap.getHeight() };
+  } finally {
+    safeDestroy(pixmap);
+    safeDestroy(page);
+    safeDestroy(doc);
   }
 }
 
@@ -276,21 +654,32 @@ function cropProofFromOpenDocument(doc, {
   padRatio = 0.12,
   minDimensionPx = 820,
   maxDimensionPx = 1480,
-  maxOutputBytes = 480 * 1024,
+  maxOutputBytes = 680 * 1024,
+  annotate = true,
+  sourceLabel = '',
+  totalPages = null,
+  agentId = '',
+  domain = '',
+  factKey = '',
+  hudHeadline = '',
+  verdict = '',
+  annotations = [],
 } = {}) {
   const parsedBbox = parseNormalizedBbox(bboxNorm);
   let page;
   try {
     if (doc.needsPassword()) return null;
-    const pageCount = doc.countPages();
+    const pageCount = totalPages || doc.countPages();
     if (pageCount <= 0) return null;
 
-    const targetIndex = clamp(Math.round(Number(pageNumber) || 1) - 1, 0, pageCount - 1);
+    const targetIndex = clamp(Math.round(Number(pageNumber) || 1) - 1, 0, doc.countPages() - 1);
     page = doc.loadPage(targetIndex);
     const pageBounds = page.getBounds();
-    const pw = Math.max(1, pageBounds[2] - pageBounds[0]);
-    const ph = Math.max(1, pageBounds[3] - pageBounds[1]);
+    const [px0, py0] = pageBounds;
+    const pw = Math.max(1, pageBounds[2] - px0);
+    const ph = Math.max(1, pageBounds[3] - py0);
 
+    const normalizedAnnotations = normalizeProofAnnotations(annotations);
     const visionRect = parsedBbox ? normalizedBboxToPageRect(parsedBbox, pageBounds) : null;
     const textRect = isPdf ? searchTextRectOnPage(page, proofExcerpt, visionRect) : null;
 
@@ -315,7 +704,20 @@ function cropProofFromOpenDocument(doc, {
       return null;
     }
 
-    const paddedRect = expandAndClampCropRect(targetRect, pageBounds, {
+    // Expand targetRect to include any explicit annotations so red dotted marks aren't clipped off!
+    let cropBaseRect = targetRect;
+    for (const ann of normalizedAnnotations) {
+      if (ann.bboxNorm) {
+        cropBaseRect = unionRects(cropBaseRect, normalizedBboxToPageRect(ann.bboxNorm, pageBounds));
+      }
+      for (const [yn, xn] of ann.points) {
+        const px = px0 + (xn / 1000) * pw;
+        const py = py0 + (yn / 1000) * ph;
+        cropBaseRect = unionRects(cropBaseRect, [px, py, px, py]);
+      }
+    }
+
+    const paddedRect = expandAndClampCropRect(cropBaseRect, pageBounds, {
       padRatio,
       minWidthRatio: isPdf ? 0.30 : 0.22,
       minHeightRatio: isPdf ? 0.14 : 0.16,
@@ -331,10 +733,49 @@ function cropProofFromOpenDocument(doc, {
       isPdf ? 4.2 : 2.2,
     );
     const finalScale = Math.min(desiredScale, maxDimensionPx / longestPts);
+    const resolvedBboxNorm = rectToNormalizedBbox(paddedRect, pageBounds);
+    const resolvedPageNumber = targetIndex + 1;
+    const sourceNote = `Cut from ${sourceLabel || (isPdf ? 'source PDF' : 'source image')}, Page ${resolvedPageNumber} of ${pageCount}, region y:${resolvedBboxNorm[0]}-${resolvedBboxNorm[2]}, x:${resolvedBboxNorm[1]}-${resolvedBboxNorm[3]} (${formatMethodLabel(method)})`;
+    const annotationNotes = normalizedAnnotations
+      .map((a) => [a.label, a.note].filter(Boolean).join(': '))
+      .filter(Boolean);
+
+    if (annotate) {
+      const base = rasterizeSubRect(page, paddedRect, finalScale, { asJpegQuality: 92 });
+      const overlayPdf = buildAnnotatedOverlayPdf({
+        jpegBytes: base.jpegBytes,
+        imgWidth: base.width,
+        imgHeight: base.height,
+        pageBounds,
+        paddedRect,
+        targetRect: textRect || targetRect,
+        resolvedBboxNorm,
+        pageNumber: resolvedPageNumber,
+        pageCount,
+        sourceLabel: sourceLabel || (isPdf ? 'Source PDF' : 'Source image'),
+        agentId,
+        domain,
+        factKey,
+        hudHeadline,
+        verdict,
+        method,
+        annotations: normalizedAnnotations,
+      });
+      const composed = renderPdfBufferToImage(overlayPdf, maxOutputBytes);
+      return {
+        ...composed,
+        pageNumber: resolvedPageNumber,
+        totalPages: pageCount,
+        bboxNorm: resolvedBboxNorm,
+        method,
+        annotated: true,
+        annotationsCount: normalizedAnnotations.length || 1,
+        annotationNotes,
+        sourceNote,
+      };
+    }
 
     const rendered = rasterizeSubRect(page, paddedRect, finalScale);
-    const resolvedBboxNorm = rectToNormalizedBbox(paddedRect, pageBounds);
-
     if (rendered.pngBytes.length <= maxOutputBytes) {
       return {
         bytes: rendered.pngBytes,
@@ -342,50 +783,41 @@ function cropProofFromOpenDocument(doc, {
         ext: 'png',
         width: rendered.width,
         height: rendered.height,
-        pageNumber: targetIndex + 1,
+        pageNumber: resolvedPageNumber,
+        totalPages: pageCount,
         bboxNorm: resolvedBboxNorm,
         method,
+        annotated: false,
+        annotationsCount: 0,
+        annotationNotes: [],
+        sourceNote,
       };
     }
 
-    // Re-rasterize directly to JPEG if PNG exceeded budget (common on textured satellite/photo scans).
-    const pixBounds = [
-      Math.floor(paddedRect[0] * finalScale),
-      Math.floor(paddedRect[1] * finalScale),
-      Math.max(Math.floor(paddedRect[0] * finalScale) + 2, Math.ceil(paddedRect[2] * finalScale)),
-      Math.max(Math.floor(paddedRect[1] * finalScale) + 2, Math.ceil(paddedRect[3] * finalScale)),
-    ];
-    const pixmap = new mupdf.Pixmap(mupdf.ColorSpace.DeviceRGB, pixBounds, false);
-    let device;
-    try {
-      pixmap.clear(255);
-      device = new mupdf.DrawDevice(mupdf.Matrix.scale(finalScale, finalScale), pixmap);
-      page.run(device, mupdf.Matrix.identity);
-      device.close();
-      const jpegBytes = Buffer.from(pixmap.asJPEG(88));
-      return {
-        bytes: jpegBytes,
-        mimeType: 'image/jpeg',
-        ext: 'jpg',
-        width: pixmap.getWidth(),
-        height: pixmap.getHeight(),
-        pageNumber: targetIndex + 1,
-        bboxNorm: resolvedBboxNorm,
-        method,
-      };
-    } finally {
-      safeDestroy(device);
-      safeDestroy(pixmap);
-    }
+    const jpg = rasterizeSubRect(page, paddedRect, finalScale, { asJpegQuality: 88 });
+    return {
+      bytes: jpg.jpegBytes,
+      mimeType: 'image/jpeg',
+      ext: 'jpg',
+      width: jpg.width,
+      height: jpg.height,
+      pageNumber: resolvedPageNumber,
+      totalPages: pageCount,
+      bboxNorm: resolvedBboxNorm,
+      method,
+      annotated: false,
+      annotationsCount: 0,
+      annotationNotes: [],
+      sourceNote,
+    };
   } finally {
     safeDestroy(page);
   }
 }
 
 /**
- * Crops a high-clarity visual proof snippet from either a PDF page or an image buffer.
- * Combines MuPDF native vector text search (when `proofExcerpt` matches selectable PDF text)
- * with Gemini normalized `[ymin, xmin, ymax, xmax]` (0..1000) vision bounding boxes.
+ * Crops a high-clarity visual proof snippet from either a PDF page or an image buffer,
+ * adding red dotted highlight markings, callout labels, and a source provenance banner + mini-map.
  */
 export function cropProofFromDocument({
   bytes,
@@ -396,7 +828,16 @@ export function cropProofFromDocument({
   padRatio = 0.12,
   minDimensionPx = 820,
   maxDimensionPx = 1480,
-  maxOutputBytes = 480 * 1024,
+  maxOutputBytes = 680 * 1024,
+  annotate = true,
+  sourceLabel = '',
+  totalPages = null,
+  agentId = '',
+  domain = '',
+  factKey = '',
+  hudHeadline = '',
+  verdict = '',
+  annotations = [],
 } = {}) {
   if (!bytes || !bytes.length) {
     return null;
@@ -416,6 +857,15 @@ export function cropProofFromDocument({
       minDimensionPx,
       maxDimensionPx,
       maxOutputBytes,
+      annotate,
+      sourceLabel,
+      totalPages,
+      agentId,
+      domain,
+      factKey,
+      hudHeadline,
+      verdict,
+      annotations,
     });
   } finally {
     safeDestroy(doc);

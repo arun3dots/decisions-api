@@ -1045,8 +1045,14 @@ function intelDomain(row) {
   if (['noc_legal', 'noc_clearance', 'land_title', 'approvals_permits', 'engineering_safety'].includes(row.domain)) return 'noc_legal';
   return 'site';
 }
+function parseStructuredMeta(raw) {
+  if (!raw) return {};
+  if (typeof raw === 'object') return raw;
+  try { return JSON.parse(raw); } catch { return {}; }
+}
 function createIntelCard(row) {
   const card = document.createElement('article'); card.className = 'card intel-card';
+  const meta = parseStructuredMeta(row.structured_json);
   if (row.proofUrl) {
     const link = document.createElement('a'); link.href = row.proofUrl; link.target = '_blank'; link.rel = 'noopener';
     const image = document.createElement('img'); image.src = row.proofUrl; image.alt = row.proof_caption || row.hud_headline; image.loading = 'lazy'; link.append(image); card.append(link);
@@ -1056,12 +1062,24 @@ function createIntelCard(row) {
   const badge = document.createElement('span'); badge.className = 'intel-agent'; badge.textContent = row.agent_id;
   const topicBadge = document.createElement('span'); topicBadge.className = 'intel-topic'; topicBadge.textContent = row.domain || 'general';
   body.append(verdict, badge, topicBadge);
+  const fallbackCutNote = row.proofUrl && !meta.proof_source_note
+    ? `Cut from ${row.entity_label || row.source_type || 'source'}${row.source_page ? `, Page ${row.source_page}` : ''}${row.crop_bbox_norm ? `, region ${row.crop_bbox_norm}` : ''}`
+    : '';
+  const annotationNotesText = Array.isArray(meta.proof_annotation_notes) && meta.proof_annotation_notes.length
+    ? 'Notes: ' + meta.proof_annotation_notes.join(' · ')
+    : '';
+  const rowTokenText = row.row_total_tokens > 0
+    ? `Tokens: ${Number(row.row_total_tokens).toLocaleString()} (${Number(row.row_input_tokens || 0).toLocaleString()} in, ${Number(row.row_output_tokens || 0).toLocaleString()} out${row.row_thinking_tokens ? `, ${Number(row.row_thinking_tokens).toLocaleString()} thinking` : ''})${row.call_batch_rows > 1 ? ` · 1/${row.call_batch_rows} of ${Number(row.call_total_tokens).toLocaleString()} call` : ''}${row.token_model ? ` · ${row.token_model}` : ''}`
+    : (row.token_role === 'none' ? 'Tokens: 0 (no AI call)' : '');
   for (const [tag, text, cls] of [
     ['small', row.project_name, ''],
     ['small', row.fact_key, 'intel-fact-key'],
     ['h3', row.hud_headline, ''],
     ['p', row.spoken_answer, ''],
     ['p', row.buyer_verify_q ? 'Ask: ' + row.buyer_verify_q : '', ''],
+    ['small', rowTokenText, 'intel-fact-key'],
+    ['small', annotationNotesText, 'intel-proof-note'],
+    ['small', meta.proof_source_note || fallbackCutNote, 'intel-proof-note'],
     ['small', row.proof_caption, ''],
     ['small', [row.entity_label, row.source_page ? 'Source page ' + row.source_page : ''].filter(Boolean).join(' \u00b7 '), ''],
   ]) {
@@ -1094,20 +1112,92 @@ function renderIntel(gallery) {
   const pageRows = filtered.slice((state.intelPage - 1) * state.pageSize, state.intelPage * state.pageSize);
   $('#intel-tab-count').textContent = '(' + rows.length + ')';
   $('#intel-progress-title').textContent = job?.currentStep || job?.currentProjectName || 'Fetching project intelligence';
+  const usage = job?.tokenUsage;
+  const rUsage = usage?.reasoning;
+  const dUsage = usage?.decisions;
+  const totalTok = usage?.totalTokens ?? ((job?.totalInputTokens || 0) + (job?.totalOutputTokens || 0));
+  const fmtNum = (n) => Number(n || 0).toLocaleString();
+  const rModels = rUsage?.byModel ? Object.keys(rUsage.byModel).join(', ') : '';
+  const tokenText = usage
+    ? `Reasoning${rModels ? ` (${rModels})` : ''}: ${fmtNum(rUsage.totalTokens)} (${fmtNum(rUsage.inputTokens)} in, ${fmtNum(rUsage.outputTokens)} out${rUsage.reasoningTokens ? `, ${fmtNum(rUsage.reasoningTokens)} thinking` : ''}) \u00b7 Decisions: ${fmtNum(dUsage.totalTokens)} (${dUsage.calls || 0} calls) \u00b7 Total: ${fmtNum(totalTok)}`
+    : `${fmtNum(job?.totalInputTokens)} in / ${fmtNum(job?.totalOutputTokens)} out tokens`;
   const detailParts = [
     (job?.projectsCompleted || 0) + '/' + (job?.totalProjects || '?') + ' projects',
     job?.docsTotal ? job.docsCompleted + '/' + job.docsTotal + ' assets' : '',
     job?.pagesTotal ? job.pagesCompleted + '/' + job.pagesTotal + ' PDF pages' : '',
-    (job?.totalInputTokens || 0) + ' input tokens',
+    tokenText,
   ].filter(Boolean);
   const progress = detailParts.join(' \u00b7 ');
   $('#intel-progress-detail').textContent = progress; $('#collection-meta').textContent = progress;
   $('#intel-summary-pill').textContent = rows.length + ' facts \u00b7 ' + (job?.stats?.riskCount || 0) + ' risks \u00b7 ' + (job?.stats?.proofCropsCount || 0) + ' proofs';
+  const tokensPill = $('#intel-tokens-pill');
+  tokensPill.hidden = !job;
+  if (job) tokensPill.textContent = tokenText;
   $('#intel-csv-path').hidden = !job?.csvPath; $('#intel-csv-path').textContent = job?.csvPath ? 'Saved: reports/' + job.csvPath : '';
   setNotice(job?.error || job?.warnings?.join(' \u00b7 ') || '');
   if (pageRows.length) gallery.append(...pageRows.map(createIntelCard));
   else showEmpty(job?.status === 'running' ? 'Extracting insights...' : 'No insights match these filters', 'Cards and visual proofs appear as each project completes.');
   renderPagination({ currentPage: state.intelPage, totalItems: filtered.length, pageItemCount: pageRows.length, totalPages: pages, hasNext: state.intelPage < pages, onPageChange: page => { state.intelPage = page; render(); } });
+}
+let intelConfigCache = null;
+function syncIntelModelPlaceholder() {
+  const provider = $('#intel-provider').value;
+  const providers = intelConfigCache?.providers || {};
+  const defaultModel = provider && providers[provider]?.defaultModel
+    ? providers[provider].defaultModel
+    : (intelConfigCache?.defaultModel || 'gemini-4-carbon');
+  $('#intel-model').placeholder = defaultModel;
+}
+async function loadIntelConfig() {
+  const pill = $('#intel-config-pill');
+  try {
+    const cfg = await api('/v1/intel/config');
+    intelConfigCache = cfg;
+    const providers = cfg.providers || {};
+    const providerSelect = $('#intel-provider');
+    const providerLabels = {
+      gemini_decisions: 'Gemini — Decisions key',
+      deepseek: 'DeepSeek',
+      openai: 'OpenAI',
+      gemini: 'Gemini intel',
+    };
+    const defaultModels = {
+      gemini_decisions: 'gemini-4-carbon',
+      deepseek: 'deepseek-flash',
+      openai: 'gpt-6.2-astra',
+      gemini: 'gemini-4-carbon',
+    };
+    for (const key of ['gemini_decisions', 'deepseek', 'openai', 'gemini']) {
+      const opt = providerSelect.querySelector(`option[value="${key}"]`);
+      if (!opt) continue;
+      const info = providers[key];
+      opt.disabled = Boolean(info && !info.configured);
+      const model = info?.defaultModel || defaultModels[key];
+      const modelLabel = (key === 'gemini_decisions' || key === 'gemini') && model === 'gemini-4-carbon'
+        ? 'gemini-4-carbon / hydrogen'
+        : model;
+      opt.textContent = `${providerLabels[key]} (${modelLabel})${info && !info.configured ? ' — no key' : ''}`;
+    }
+    if (providerSelect.value && providers[providerSelect.value] && !providers[providerSelect.value].configured) {
+      providerSelect.value = '';
+    }
+    syncIntelModelPlaceholder();
+    const keyList = ['gemini_decisions', 'deepseek', 'openai', 'gemini']
+      .filter((k) => providers[k]?.configured)
+      .map((k) => (k === 'gemini_decisions' ? 'Gemini(Decisions key)' : k === 'deepseek' ? 'DeepSeek' : k === 'openai' ? 'OpenAI' : 'Gemini(intel)'));
+    const readyAny = Boolean(cfg.hasIntelApiKey || cfg.anyProviderConfigured);
+    pill.textContent = [
+      `Reasoning: ${cfg.hasIntelApiKey ? `${cfg.provider || 'configured'} (${cfg.defaultModel})` : (providers.gemini_decisions?.configured ? 'pick Gemini — Decisions key' : 'missing key')}`,
+      keyList.length ? `Keys: ${keyList.join(', ')}` : '',
+      `S3: ${cfg.s3Configured ? 'ready' : 'missing'}`,
+      `DB CSV: ${cfg.dbExportAvailable ? 'ready' : 'missing'}`,
+    ].filter(Boolean).join(' \u00b7 ');
+    pill.classList.toggle('is-warn', !readyAny);
+    const dbOpt = $('#intel-source').querySelector('option[value="db_s3"]');
+    if (dbOpt) dbOpt.disabled = !(cfg.s3Configured && cfg.dbExportAvailable);
+  } catch {
+    pill.textContent = 'Could not load intel config';
+  }
 }
 async function loadIntelReports() { await populateReportSelect($('#intel-resume-select'), '/v1/intel/reports', 'New intelligence CSV report'); }
 async function pollIntelAnalysis(id) {
@@ -1123,18 +1213,35 @@ async function pollIntelAnalysis(id) {
 async function startIntelAnalysis() {
   const domains = [[$('#intel-domain-site'), 'site'], [$('#intel-domain-geo'), 'geo'], [$('#intel-domain-floor-plan'), 'floor_plan'], [$('#intel-domain-noc-legal'), 'noc_legal']].filter(([el]) => el.checked).map(([, domain]) => domain);
   if (!domains.length) { setNotice('Select at least one intelligence domain.'); return; }
-  const mode = $('#intel-mode').value || 'standard';
+  const mode = $('#intel-mode').value || 'plans_only';
+  const source = $('#intel-source').value || 'api';
+  const provider = $('#intel-provider').value || '';
+  const intelModel = $('#intel-model').value.trim();
   const projectIds = $('#intel-project-ids').value.split(/[,\s]+/).filter(Boolean);
   const resumeCsv = $('#intel-resume-select').value;
+  const resumeIncomplete = Boolean(resumeCsv && $('#intel-resume-incomplete').checked);
   const sequence = ++state.intelSequence; clearTimeout(state.intelPollTimer);
   state.mode = 'intel'; state.intelPage = 1; state.intelJobId = null; state.intelJob = { status: 'running', results: [] }; render();
   try {
-    const job = await api('/v1/intel/analyze', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode, maxProjects: Number($('#intel-limit').value), domains, ...(projectIds.length ? { projectIds } : {}), ...(resumeCsv ? { resumeCsv } : {}) }) });
+    const payload = {
+      mode,
+      source,
+      ...(provider ? { provider } : {}),
+      ...(source === 'db_s3' ? { dbExportCsv: 'rera-db-export.csv' } : {}),
+      ...(intelModel ? { intelModel } : {}),
+      maxProjects: Number($('#intel-limit').value),
+      domains,
+      ...(projectIds.length ? { projectIds } : {}),
+      ...(resumeCsv ? { resumeCsv } : {}),
+      ...(resumeIncomplete ? { resumeIncomplete: true } : {}),
+    };
+    const job = await api('/v1/intel/analyze', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) });
     if (sequence !== state.intelSequence) { void fetch('/v1/intel/analyze/' + job.id, { method: 'DELETE' }).catch(() => {}); return; }
     state.intelJob = job; state.intelJobId = job.id; render(); await pollIntelAnalysis(job.id);
   } catch (error) { if (sequence !== state.intelSequence) return; state.intelJob = { ...state.intelJob, status: 'failed', error: error.message }; render(); }
 }
 $('#intel-tab').addEventListener('click', () => { state.mode = 'intel'; render(); });
+$('#intel-provider').addEventListener('change', syncIntelModelPlaceholder);
 $('#analyze-intel-btn').addEventListener('click', startIntelAnalysis);
 for (const el of [$('#intel-agent-filter'), $('#intel-domain-filter'), $('#intel-topic-filter'), $('#intel-verdict-filter'), $('#intel-proofs-only')]) el.addEventListener('change', () => { state.intelPage = 1; render(); });
 for (const [el, format] of [[$('#intel-export-csv'), 'csv'], [$('#intel-export-summary-csv'), 'summary_csv'], [$('#intel-export-json'), 'json']]) el.addEventListener('click', () => { if (state.intelJobId) window.location.assign('/v1/intel/analyze/' + state.intelJobId + '?format=' + format); });
@@ -1142,6 +1249,7 @@ $('#cancel-intel-audit').addEventListener('click', async () => {
   if (!state.intelJobId) return;
   try { const job = await api('/v1/intel/analyze/' + state.intelJobId, { method: 'DELETE' }); state.intelJob = { ...job, results: state.intelJob.results }; render(); } catch (error) { setNotice(error.message); }
 });
+void loadIntelConfig();
 void loadIntelReports();
 
 $('#search-form').addEventListener('submit', (event) => {
